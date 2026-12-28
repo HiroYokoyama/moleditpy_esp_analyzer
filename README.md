@@ -20,8 +20,13 @@ MoleditPy plugin for exact quantum-mechanical electrostatic potential (ESP) anal
 - Builds electron-density isosurfaces (default ρ = 0.001 a.u.) directly from the wavefunction and maps V(r) onto the 3D surface in MoleditPy.
 - Computes quantitative molecular surface statistics (surface area, V_min, V_max, V̄_S, V̄_S⁺, V̄_S⁻, variance σ²_tot, balance parameter ν, internal charge separation Π) and locates local surface maxima and minima.
 - Interactive 3D visualization controls: colormap, units (`a.u.` or `kcal/mol`), auto/manual color range, opacity, and toggleable extrema markers.
-- Automatic disk caching of computed surfaces and ESP values keyed by wavefunction file content and parameters.
 - Export of surface statistics and extrema to CSV, and 3D ESP or electron-density grids to standard Gaussian `.cube` files.
+
+## Usage
+
+1. Generate a `.wfn` or `.wfx` file (e.g. `orca_2aim name` for ORCA, `Output=WFN`/`Output=WFX` for Gaussian).
+2. Choose **Analysis ▸ Wavefunction ▸ ESP Analyzer...** in MoleditPy (if you already opened a `.wfn`/`.wfx` file via WFN/WFX Opener, it is loaded automatically).
+3. Click **Open WFN/WFX File...** (if not auto-loaded) and click **Calculate ESP Surface**.
 
 ## License
 

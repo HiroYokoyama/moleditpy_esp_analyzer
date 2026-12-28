@@ -123,17 +123,17 @@ def context(qapp):
 
 
 def test_menu_registration_and_window_open(context):
-    assert "Extensions/ESP Analyzer..." in context.menus
-    window = context.menus["Extensions/ESP Analyzer..."]()
+    assert "Analysis/Wavefunction/ESP Analyzer..." in context.menus
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
     assert isinstance(window, EspDialog)
     assert window.isVisible()
     # Reusing the open window returns the same instance
-    assert context.menus["Extensions/ESP Analyzer..."]() is window
+    assert context.menus["Analysis/Wavefunction/ESP Analyzer..."]() is window
     window.close()
 
 
 def test_full_esp_workflow_and_controls(context, tmp_path):
-    window = context.menus["Extensions/ESP Analyzer..."]()
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
     wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
     assert window.load_file(wfn_path)
     assert context.current_molecule is not None
@@ -226,7 +226,7 @@ def test_full_esp_workflow_and_controls(context, tmp_path):
     assert view.ACTOR_SURFACE not in context.plotter.actors
 
     # Restore via dialog.restore
-    window2 = context.menus["Extensions/ESP Analyzer..."]()
+    window2 = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
     window2.restore(wfn_path, saved)
     assert window2.units_combo.currentText() == "kcal/mol"
     assert window2.wfn is not None
@@ -240,7 +240,7 @@ def test_shortened_helper():
 
 
 def test_worker_cancellation_and_restore_safety(context):
-    window = context.menus["Extensions/ESP Analyzer..."]()
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
     wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
     assert window.load_file(wfn_path)
     window.spacing_spin.setValue(0.35)
@@ -272,7 +272,7 @@ def test_worker_cancellation_and_restore_safety(context):
 def test_gui_cube_export(context, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QFileDialog
 
-    window = context.menus["Extensions/ESP Analyzer..."]()
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
     wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
     assert window.load_file(wfn_path)
     assert window.export_cube_button.isEnabled()
