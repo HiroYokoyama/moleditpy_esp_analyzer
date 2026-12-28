@@ -565,10 +565,18 @@ def test_numerical_regression_points_and_full_surface():
         vals = ElectrostaticPotential(wfn).evaluate(np.asarray(pts, dtype=float))
         assert np.allclose(vals, exp_v, rtol=1e-7, atol=1e-9), fname
 
-    # Full 3D density-isosurface ESP regression on H2O and benzene
+    # Full 3D density-isosurface ESP regression on H2O, benzene, and ECP+EDF HI
     surf_cases = [
         ("h2o_631gd.wfn", 0.35, 42.755001, -0.06605338, 0.07843059, 0.00075552),
         ("benzene.wfn", 0.40, 125.451859, -0.03274177, 0.02314151, -0.00052281),
+        (
+            "gaussian_hi_lanl2dz.wfx",
+            0.40,
+            76.802775,
+            -0.01364151,
+            0.03398773,
+            0.00370702,
+        ),
     ]
     for fname, sp, exp_area, exp_vmin, exp_vmax, exp_vmean in surf_cases:
         wfn = read_wfn(os.path.join(SAMPLES, fname))
