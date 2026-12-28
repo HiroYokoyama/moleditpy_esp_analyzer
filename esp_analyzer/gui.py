@@ -530,23 +530,27 @@ class EspDialog(QDialog):
         return current != used
 
     def _sync_export_buttons(self):
-        """Exports need a current result; stale results must not be exported."""
+        """CSV needs a current result; cube export recomputes from the wfn.
+
+        A stale surface result therefore blocks only the CSV export. Cube
+        export uses the current spacing/padding (the isovalue is irrelevant
+        to it), so it stays available whenever no worker is busy.
+        """
         busy = self._worker is not None
         stale = self._result_is_stale()
         self.export_button.setEnabled(
             self.result is not None and not stale and not busy
         )
-        self.export_cube_button.setEnabled(
-            self.wfn is not None and not stale and not busy
-        )
+        self.export_cube_button.setEnabled(self.wfn is not None and not busy)
 
     def _mark_stale(self):
-        """Block exports and warn when parameters no longer match the result."""
+        """Block CSV export and warn when parameters no longer match."""
         self._sync_export_buttons()
         if self._result_is_stale():
             self.context.show_status_message(
                 "ESP Analyzer: parameters changed; shown results are stale "
-                "and cannot be exported. Click Calculate ESP to recompute."
+                "and cannot be exported as CSV. Click Calculate ESP to "
+                "recompute. Cube export uses the current spacing/padding."
             )
 
     def calculate(self):
@@ -779,6 +783,12 @@ class EspDialog(QDialog):
             plotter.render()
 
     def export_results(self):
+        if self._worker is not None:
+            self.context.show_status_message(
+                "ESP Analyzer: calculation in progress; CSV export is "
+                "available when it finishes."
+            )
+            return
         if self.result is None or self._result_is_stale():
             if self._result_is_stale():
                 self._mark_stale()
@@ -805,10 +815,19 @@ class EspDialog(QDialog):
         self.context.show_status_message(f"Wrote {path}")
 
     def export_cube(self):
-        """Export the ESP or electron-density 3D grid as a Gaussian .cube file."""
-        if self.wfn is None or self._result_is_stale():
-            if self._result_is_stale():
-                self._mark_stale()
+        """Export the ESP or electron-density 3D grid as a Gaussian .cube file.
+
+        The grid is recomputed with the current spacing/padding, so a stale
+        surface result does not block this. A running worker does: starting
+        a cube export must never silently cancel a calculation.
+        """
+        if self.wfn is None:
+            return
+        if self._worker is not None:
+            self.context.show_status_message(
+                "ESP Analyzer: calculation in progress; cube export is "
+                "available when it finishes."
+            )
             return
         default_dir = os.path.dirname(self.path) if self.path else ""
         stem = (
@@ -826,8 +845,13 @@ class EspDialog(QDialog):
         )
         if not path:
             return
+        if self._worker is not None:
+            self.context.show_status_message(
+                "ESP Analyzer: calculation in progress; cube export is "
+                "available when it finishes."
+            )
+            return
         kind = "density" if selected == rho_filter else "esp"
-        self._cancel_worker()
         self.calculate_button.setEnabled(False)
         worker = CubeExportWorker(
             path,

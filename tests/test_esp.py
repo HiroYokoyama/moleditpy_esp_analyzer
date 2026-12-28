@@ -447,6 +447,70 @@ def test_invalid_wavefunction_values_rejected():
     with pytest.raises(IndexError):
         Wavefunction(**{**base, "types": [36]})
 
+    # Shape mismatches / empty orbital data: clean WfnError, no IndexError
+    # or silently ignored extra coefficients.
+    for change in (
+        {"coefficients": [[0.7, 0.1]]},
+        {"coefficients": np.zeros((0, 1))},
+        {"coefficients": np.zeros((1, 0))},
+        {"occ": []},
+        {"occ": [1.0, 1.0]},
+    ):
+        wfn = Wavefunction(**{**base, **change})
+        with pytest.raises(WfnError):
+            validate_wavefunction(wfn)
+        with pytest.raises(WfnError):
+            ElectrostaticPotential(wfn)
+
+    # EDF core density is validated too (outside the canonical reader).
+    for centers, exponents, coefficients in (
+        ([0], [-1.0], [0.5]),
+        ([0], [0.0], [0.5]),
+        ([0], [float("nan")], [0.5]),
+        ([0], [1.0], [float("inf")]),
+        ([1], [1.0], [0.5]),
+        ([-1], [1.0], [0.5]),
+        ([0, 0], [1.0], [0.5, 0.5]),
+    ):
+        wfn = Wavefunction(**base)
+        wfn.core_centers = np.asarray(centers, dtype=int)
+        wfn.core_exponents = np.asarray(exponents, dtype=float)
+        wfn.core_coefficients = np.asarray(coefficients, dtype=float)
+        with pytest.raises(WfnError):
+            validate_wavefunction(wfn)
+        with pytest.raises(WfnError):
+            ElectrostaticPotential(wfn)
+
+
+def test_nonfinite_grid_parameters_rejected(tmp_path):
+    """NaN/inf spacing, padding, isovalue, merge_radius must not slip through."""
+    from esp_analyzer.cube import export_gaussian_cube
+
+    wfn = Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1])
+    for kwargs in (
+        {"spacing": float("nan")},
+        {"spacing": float("inf")},
+        {"padding": float("nan")},
+        {"padding": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            export_gaussian_cube(str(tmp_path / "x.cube"), wfn, **kwargs)
+        with pytest.raises(ValueError):
+            build_density_surface(wfn, **kwargs)
+    with pytest.raises(ValueError):
+        build_density_surface(wfn, isovalue=float("nan"))
+
+    pv = pytest.importorskip("pyvista")
+    sphere = pv.Sphere(radius=3.0, theta_resolution=8, phi_resolution=8)
+    values = np.asarray(sphere.points[:, 2], dtype=float)
+    for radius in (float("nan"), float("inf"), -1.0):
+        with pytest.raises(ValueError):
+            find_surface_extrema(sphere, values, merge_radius=radius)
+    bad = values.copy()
+    bad[0] = float("nan")
+    with pytest.raises(ValueError):
+        find_surface_extrema(sphere, bad)
+
 
 def test_cube_export_rejects_singular_grid_point(tmp_path):
     """A grid point on a nucleus gives inf ESP; no invalid cube may be written."""

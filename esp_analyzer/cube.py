@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from . import PLUGIN_VERSION
@@ -99,10 +101,12 @@ def export_gaussian_cube(
     *spacing* and *padding* are in Bohr. *kind* is ``"esp"`` or ``"density"``.
     Returns True on completion, or False if cancelled via *progress*.
     """
-    if spacing <= 0:
-        raise ValueError("Grid spacing must be positive.")
-    if padding < 0:
-        raise ValueError("Padding must be non-negative.")
+    spacing = float(spacing)
+    padding = float(padding)
+    if not math.isfinite(spacing) or spacing <= 0:
+        raise ValueError("Grid spacing must be positive and finite.")
+    if not math.isfinite(padding) or padding < 0:
+        raise ValueError("Padding must be non-negative and finite.")
     if kind not in ("esp", "density"):
         raise ValueError("Cube export kind must be 'esp' or 'density'.")
     if len(wfn.coords) == 0:

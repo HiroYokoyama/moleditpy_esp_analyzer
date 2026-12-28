@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .wavefunction import BOHR_TO_ANGSTROM
@@ -63,12 +65,15 @@ def build_density_surface(
     """
     import pyvista as pv
 
-    if isovalue <= 0:
-        raise ValueError("Isovalue must be positive.")
-    if spacing <= 0:
-        raise ValueError("Grid spacing must be positive.")
-    if padding < 0:
-        raise ValueError("Padding must be non-negative.")
+    isovalue = float(isovalue)
+    spacing = float(spacing)
+    padding = float(padding)
+    if not math.isfinite(isovalue) or isovalue <= 0:
+        raise ValueError("Isovalue must be positive and finite.")
+    if not math.isfinite(spacing) or spacing <= 0:
+        raise ValueError("Grid spacing must be positive and finite.")
+    if not math.isfinite(padding) or padding < 0:
+        raise ValueError("Padding must be non-negative and finite.")
     if len(wfn.coords) == 0:
         return None
 
@@ -209,6 +214,11 @@ def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.8):
         return []
     if len(values) != n:
         raise ValueError("Surface vertices and ESP values must have the same length.")
+    merge_radius = float(merge_radius)
+    if not math.isfinite(merge_radius) or merge_radius < 0:
+        raise ValueError("Merge radius must be non-negative and finite.")
+    if not np.isfinite(values).all() or not np.isfinite(points).all():
+        raise ValueError("Surface vertices and ESP values must be finite.")
 
     neighbors = [set() for _ in range(n)]
     for a, b, c in faces:

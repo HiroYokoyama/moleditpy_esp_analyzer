@@ -113,18 +113,68 @@ def validate_wavefunction(wfn):
     """
     from .wavefunction import WfnError
 
-    for name in ("coords", "charges", "exponents", "coefficients", "occupations"):
-        if not np.isfinite(getattr(wfn, name)).all():
-            raise WfnError("The wavefunction holds values that are not numbers.")
-    if len(wfn.exponents) and (wfn.exponents <= 0).any():
-        raise WfnError("Primitive exponents must be positive.")
-    if len(wfn.occupations) and (wfn.occupations < 0).any():
-        raise WfnError("Orbital occupations must not be negative.")
-    if len(wfn.centers) and (
-        wfn.centers.min() < 0 or wfn.centers.max() >= len(wfn.coords)
+    coords = np.asarray(wfn.coords, dtype=float)
+    charges = np.asarray(wfn.charges, dtype=float)
+    centers = np.asarray(wfn.centers)
+    exponents = np.asarray(wfn.exponents, dtype=float)
+    powers = np.asarray(wfn.powers)
+    coefficients = np.asarray(wfn.coefficients, dtype=float)
+    occupations = np.asarray(wfn.occupations, dtype=float)
+    core_centers = np.asarray(wfn.core_centers)
+    core_exponents = np.asarray(wfn.core_exponents, dtype=float)
+    core_coefficients = np.asarray(wfn.core_coefficients, dtype=float)
+
+    if coords.ndim != 2 or coords.shape[1:] != (3,) or len(coords) == 0:
+        raise WfnError("The wavefunction has no atomic coordinates.")
+    if charges.shape != (len(coords),):
+        raise WfnError("The wavefunction nuclear charges do not match its atoms.")
+    n_primitives = len(exponents)
+    if (
+        exponents.ndim != 1
+        or centers.shape != (n_primitives,)
+        or powers.shape != (n_primitives, 3)
     ):
+        raise WfnError("The wavefunction primitive functions are inconsistent.")
+    if (
+        coefficients.ndim != 2
+        or coefficients.shape[0] == 0
+        or coefficients.shape[1] == 0
+        or coefficients.shape[1] != n_primitives
+        or occupations.shape != (coefficients.shape[0],)
+    ):
+        raise WfnError(
+            "The wavefunction orbital coefficients and occupations are inconsistent."
+        )
+    if not (
+        core_centers.ndim == core_exponents.ndim == core_coefficients.ndim == 1
+        and len(core_centers) == len(core_exponents) == len(core_coefficients)
+    ):
+        raise WfnError("The wavefunction EDF core density is inconsistent.")
+
+    for values in (
+        coords,
+        charges,
+        exponents,
+        coefficients,
+        occupations,
+        core_exponents,
+        core_coefficients,
+    ):
+        if not np.isfinite(values).all():
+            raise WfnError("The wavefunction holds values that are not numbers.")
+    if len(exponents) and (exponents <= 0).any():
+        raise WfnError("Primitive exponents must be positive.")
+    if len(core_exponents) and (core_exponents <= 0).any():
+        raise WfnError("EDF core exponents must be positive.")
+    if (occupations < 0).any():
+        raise WfnError("Orbital occupations must not be negative.")
+    if len(centers) and (centers.min() < 0 or centers.max() >= len(coords)):
         raise WfnError("A function of the file belongs to no atom.")
-    if len(wfn.powers) and (wfn.powers < 0).any():
+    if len(core_centers) and (
+        core_centers.min() < 0 or core_centers.max() >= len(coords)
+    ):
+        raise WfnError("An EDF core function of the file belongs to no atom.")
+    if len(powers) and (powers < 0).any():
         raise WfnError("The file has functions beyond g, which are not supported.")
 
 

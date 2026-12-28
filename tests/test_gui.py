@@ -157,15 +157,16 @@ def test_full_esp_workflow_and_controls(context, tmp_path):
     assert window.table.rowCount() >= 2
     assert context.modified >= 1
 
-    # Changing a parameter marks the shown result stale and blocks exports
+    # Changing a parameter marks the shown result stale and blocks CSV
+    # export, but cube export recomputes with current spacing/padding
+    # (isovalue is irrelevant to it) and stays available.
     assert window.export_button.isEnabled()
     assert window.export_cube_button.isEnabled()
     window.isovalue_spin.setValue(0.0020)
     assert "stale" in context.messages[-1]
     assert not window.export_button.isEnabled()
-    assert not window.export_cube_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
     window.export_results()
-    window.export_cube()
     assert window._worker is None
     # Restoring the computed parameters makes the result exportable again
     window.isovalue_spin.setValue(0.0010)
@@ -245,6 +246,12 @@ def test_worker_cancellation_and_restore_safety(context):
     window.spacing_spin.setValue(0.35)
     window.calculate()
     assert window._worker is not None
+    # Direct export calls while busy must neither export nor cancel the worker
+    worker = window._worker
+    window.export_results()
+    window.export_cube()
+    assert window._worker is worker
+    assert not worker.isInterruptionRequested()
     window._cancel_worker()
     QCoreApplication.processEvents()
     assert window._worker is None
