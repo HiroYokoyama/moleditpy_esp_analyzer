@@ -424,10 +424,16 @@ def test_gaussian_cube_export(tmp_path, kind):
 
 def test_invalid_wavefunction_values_rejected():
     """Non-positive exponents / negative occupations must not silently skew ESP."""
-    base = dict(
-        symbols=["H"], coords=[[0.0, 0.0, 0.0]], charges=[1.0], centers=[0],
-        types=[1], exponents=[0.5], coefficients=[[0.7]], occ=[1.0],
-    )
+    base = {
+        "symbols": ["H"],
+        "coords": [[0.0, 0.0, 0.0]],
+        "charges": [1.0],
+        "centers": [0],
+        "types": [1],
+        "exponents": [0.5],
+        "coefficients": [[0.7]],
+        "occ": [1.0],
+    }
     # Validation lives outside the shared canonical reader: it runs on the
     # loaded object (GUI load path and ElectrostaticPotential construction).
     for change in (

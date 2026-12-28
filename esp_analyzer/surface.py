@@ -256,9 +256,12 @@ def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.8):
         if vi >= nbr_vals.max() and vi > nbr_vals.min():
             if not use_ball or vi >= ball_values(i).max():
                 raw_max.append(i)
-        elif vi <= nbr_vals.min() and vi < nbr_vals.max():
-            if not use_ball or vi <= ball_values(i).min():
-                raw_min.append(i)
+        elif (
+            vi <= nbr_vals.min()
+            and vi < nbr_vals.max()
+            and (not use_ball or vi <= ball_values(i).min())
+        ):
+            raw_min.append(i)
 
     def _merge(indices, descending):
         ordered = sorted(indices, key=lambda idx: values[idx], reverse=descending)
