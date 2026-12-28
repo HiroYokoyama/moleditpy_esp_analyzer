@@ -18,9 +18,9 @@ MoleditPy plugin for exact quantum-mechanical electrostatic potential (ESP) anal
 
 - Reads `.wfn` and `.wfx` wavefunction files (s to g Cartesian Gaussians, including `.wfx` EDF core densities for ECP calculations).
 - Evaluates the exact electrostatic potential analytically via McMurchie–Davidson Hermite Gaussian expansion and Boys functions:
-  $$V(\mathbf{r}) = \sum_A \frac{Z_A}{|\mathbf{r} - \mathbf{R}_A|} - \int \frac{\rho(\mathbf{r}')}{|\mathbf{r} - \mathbf{r}'|}\,d\mathbf{r}'$$
-- Builds electron-density isosurfaces (default $\rho = 0.001\text{ a.u.}$) directly from the wavefunction and maps $V(\mathbf{r})$ onto the 3D surface in MoleditPy.
-- Computes quantitative molecular surface statistics (surface area, $V_{\min}$, $V_{\max}$, $\bar{V}_S$, $\bar{V}_S^+$, $\bar{V}_S^-$, variance $\sigma_{\text{tot}}^2$, balance parameter $\nu$, internal charge separation $\Pi$) and locates local surface maxima and minima.
+  `V(r) = Σ_A Z_A / |r - R_A| - ∫ ρ(r') / |r - r'| dr'`
+- Builds electron-density isosurfaces (default ρ = 0.001 a.u.) directly from the wavefunction and maps V(r) onto the 3D surface in MoleditPy.
+- Computes quantitative molecular surface statistics (surface area, V_min, V_max, V̄_S, V̄_S⁺, V̄_S⁻, variance σ²_tot, balance parameter ν, internal charge separation Π) and locates local surface maxima and minima.
 - Interactive 3D visualization controls: colormap, units (`a.u.` or `kcal/mol`), auto/manual color range, opacity, and toggleable extrema markers.
 - CSV export of surface statistics and extrema.
 
