@@ -157,10 +157,20 @@ def test_full_esp_workflow_and_controls(context, tmp_path):
     assert window.table.rowCount() >= 2
     assert context.modified >= 1
 
-    # Changing a parameter marks the shown result stale
+    # Changing a parameter marks the shown result stale and blocks exports
+    assert window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
     window.isovalue_spin.setValue(0.0020)
     assert "stale" in context.messages[-1]
+    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
+    window.export_results()
+    window.export_cube()
+    assert window._worker is None
+    # Restoring the computed parameters makes the result exportable again
     window.isovalue_spin.setValue(0.0010)
+    assert window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
 
     # Switch units to kcal/mol and verify scalar bar updates
     window.units_combo.setCurrentText("kcal/mol")

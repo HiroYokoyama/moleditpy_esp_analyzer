@@ -128,30 +128,6 @@ def validate_wavefunction(wfn):
         raise WfnError("The file has functions beyond g, which are not supported.")
 
 
-def density_gradient(wfn, points):
-    """Density and gradient, guarding the empty point set outside the reader."""
-    points = np.asarray(points, dtype=float).reshape(-1, 3)
-    if len(points) == 0:
-        return np.zeros(0), np.zeros((0, 3))
-    return wfn.gradient(points)
-
-
-def density_derivatives(wfn, points):
-    """Density derivatives, guarding the empty point set outside the reader."""
-    points = np.asarray(points, dtype=float).reshape(-1, 3)
-    if len(points) == 0:
-        return np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3, 3)), np.zeros(0)
-    return wfn.derivatives(points)
-
-
-def density_values(wfn, points):
-    """Density/Laplacian/orbitals, guarding the empty point set outside."""
-    points = np.asarray(points, dtype=float).reshape(-1, 3)
-    if len(points) == 0:
-        return np.zeros(0), np.zeros(0), np.zeros((0, len(wfn.occupations)))
-    return wfn.values(points)
-
-
 def _group_primitives(wfn):
     """Group primitives by (center, exponent, total angular momentum L)."""
     grouped = {}

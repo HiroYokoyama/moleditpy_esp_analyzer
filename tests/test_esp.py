@@ -12,9 +12,6 @@ from esp_analyzer.esp import (
     ElectrostaticPotential,
     _boys_table,
     boys,
-    density_derivatives,
-    density_gradient,
-    density_values,
     validate_wavefunction,
 )
 from esp_analyzer.surface import (
@@ -449,19 +446,6 @@ def test_invalid_wavefunction_values_rejected():
     # the GUI load path presents as a clean "beyond g" message.
     with pytest.raises(IndexError):
         Wavefunction(**{**base, "types": [36]})
-
-
-def test_empty_point_sets():
-    """Density derivatives of no points return empty arrays, not a crash."""
-    wfn = Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1])
-    empty = np.zeros((0, 3))
-    assert wfn.density(empty).shape == (0,)
-    rho, grad = density_gradient(wfn, empty)
-    assert rho.shape == (0,) and grad.shape == (0, 3)
-    rho, grad, hess, kinetic = density_derivatives(wfn, empty)
-    assert hess.shape == (0, 3, 3) and kinetic.shape == (0,)
-    rho, lap, phi = density_values(wfn, empty)
-    assert rho.shape == (0,) and phi.shape == (0, 1)
 
 
 def test_cube_export_rejects_singular_grid_point(tmp_path):
