@@ -25,11 +25,22 @@ During development the total electrostatic potential V(r) of water
 of 8 December 2024. No code of Multiwfn is included in or distributed with this plugin, and
 its author has not reviewed or endorsed it.
 
-| Point (bohr) | This plugin (v0.0.1, a.u.) | Multiwfn (a.u.) | |Δ| (a.u.) |
-|---|---|---|---|
-| `(0.0, 0.0, -1.5)` | 0.23049078 | 0.23049079 | 1.4 × 10⁻⁸ |
-| `(0.0, 1.5, 1.0)` | 0.08342602 | 0.08342604 | 1.5 × 10⁻⁸ |
-| `(1.0, 0.5, -0.5)` | 0.35444756 | 0.35444757 | 1.4 × 10⁻⁸ |
+| System | Point (bohr) | This plugin (v0.0.4, a.u.) | Multiwfn (a.u.) | |Δ| (a.u.) |
+|---|---|---|---|---|
+| Water (`h2o_631gd.wfn`) | `(0.0, 0.0, -1.5)` | +0.23049078 | +0.23049079 | 1.4 × 10⁻⁸ |
+| Water (`h2o_631gd.wfn`) | `(0.0, 1.5, 1.0)` | +0.08342602 | +0.08342604 | 1.5 × 10⁻⁸ |
+| Water (`h2o_631gd.wfn`) | `(1.0, 0.5, -0.5)` | +0.35444756 | +0.35444757 | 1.4 × 10⁻⁸ |
+| Benzene (`benzene.wfn`) | `(0.0, 0.0, 0.0)` | +0.1517720 | +0.1517720 | 5.1 × 10⁻⁸ |
+| Benzene (`benzene.wfn`) | `(0.0, 0.0, 2.5)` | −0.0229244 | −0.0229244 | 5.4 × 10⁻⁸ |
+| Benzene (`benzene.wfn`) | `(5.5, 0.0, 0.0)` | +0.4149949 | +0.4149949 | 4.2 × 10⁻⁸ |
+| Cubane (`cubane.wfn`) | `(0.0, 0.0, 0.0)` | +0.2786610 | +0.2786611 | 6.8 × 10⁻⁸ |
+| Cubane (`cubane.wfn`) | `(3.5, 3.5, 3.5)` | +0.0885421 | +0.0885421 | 5.3 × 10⁻⁸ |
+| HI ECP+EDF (`gaussian_hi_lanl2dz.wfx`) | `(0.0, 0.0, -4.0)` | +0.0174974 | +0.0174973 | 1.3 × 10⁻⁷ |
+
+Note: for `gaussian_hi_lanl2dz.wfx` (ECP + EDF), outside the iodine core (such as on the
+ρ = 0.001 a.u. vdW surface) this plugin and Multiwfn agree to 10⁻⁷ a.u.; deep inside the
+iodine core, this plugin evaluates the full nuclear charge plus EDF core electrons whereas
+Multiwfn's point ESP uses the valence effective nuclear charge.
 
 Multiwfn asks to be cited wherever it is used:
 
