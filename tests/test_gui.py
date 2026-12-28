@@ -14,8 +14,9 @@ pv = pytest.importorskip("pyvista")
 from PySide6.QtCore import QCoreApplication
 
 import esp_analyzer as plugin
-from esp_analyzer import view
+from esp_analyzer import cache, view
 from esp_analyzer.gui import EspDialog, export_csv, shortened
+from esp_analyzer.surface import HARTREE_TO_KCAL
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -23,12 +24,14 @@ SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
 class FakePlotter:
     def __init__(self):
         self.actors = {}
+        self.actor_kwargs = {}
         self.scalar_bars = set()
         self.renders = 0
 
-    def add_mesh(self, mesh, name, scalar_bar_args=None, **_kwargs):
+    def add_mesh(self, mesh, name, scalar_bar_args=None, **kwargs):
         assert mesh.n_points > 0
         self.actors[name] = mesh
+        self.actor_kwargs[name] = kwargs
         if scalar_bar_args and "title" in scalar_bar_args:
             self.scalar_bars.add(scalar_bar_args["title"])
         return MagicMock()
@@ -110,12 +113,14 @@ class FakeContext:
 
 
 @pytest.fixture
-def context(qapp):
+def context(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, "DEFAULT_CACHE_DIR", str(tmp_path / "esp_cache"))
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
     for reset in ctx.resets:
         reset()
+    QCoreApplication.processEvents()
 
 
 def test_menu_registration_and_window_open(context):
@@ -147,20 +152,40 @@ def test_full_esp_workflow_and_controls(context, tmp_path):
     assert view.ACTOR_SURFACE in context.plotter.actors
     assert view.ACTOR_MAXIMA in context.plotter.actors
     assert view.ACTOR_MINIMA in context.plotter.actors
+    # Chemical ESP convention: Max (positive) = blue, Min (negative) = red
+    assert context.plotter.actor_kwargs[view.ACTOR_MAXIMA]["color"] == "#1f77b4"
+    assert context.plotter.actor_kwargs[view.ACTOR_MINIMA]["color"] == "#d62728"
     assert window.table.rowCount() >= 2
     assert context.modified >= 1
+
+    # Second calculate with identical params loads synchronously from disk cache
+    window.calculate()
+    assert window._worker is None
+    assert context.messages[-1].endswith("(cached)")
 
     # Switch units to kcal/mol and verify scalar bar updates
     window.units_combo.setCurrentText("kcal/mol")
     assert view.BAR_TITLE_KCAL in context.plotter.scalar_bars
 
-    # Switch range modes
+    # Switch range modes and verify Manual limits convert on unit switch
     window.range_combo.setCurrentText("Min-Max")
     assert not window.min_spin.isEnabled()
     window.range_combo.setCurrentText("Manual")
     assert window.min_spin.isEnabled()
     window.min_spin.setValue(-30.0)
     window.max_spin.setValue(30.0)
+    window.units_combo.setCurrentText("a.u.")
+    assert window.min_spin.value() == pytest.approx(-30.0 / HARTREE_TO_KCAL, abs=1e-4)
+    assert window.max_spin.value() == pytest.approx(30.0 / HARTREE_TO_KCAL, abs=1e-4)
+    window.units_combo.setCurrentText("kcal/mol")
+    assert window.min_spin.value() == pytest.approx(-30.0, abs=0.1)
+    assert window.max_spin.value() == pytest.approx(30.0, abs=0.1)
+
+    # Manual range min >= max stays non-degenerate for PyVista clim
+    window.min_spin.setValue(25.0)
+    window.max_spin.setValue(10.0)
+    clim = context.plotter.actor_kwargs[view.ACTOR_SURFACE]["clim"]
+    assert clim[0] < clim[1]
 
     # Toggle surface and extrema visibility
     window.show_surface_check.setChecked(False)
@@ -202,3 +227,52 @@ def test_shortened_helper():
     assert shortened("short.wfn") == "short.wfn"
     long_name = "a" * 80 + ".wfn"
     assert len(shortened(long_name, length=30)) <= 30
+
+
+def test_worker_cancellation_and_restore_safety(context):
+    window = context.menus["Extensions/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    window.spacing_spin.setValue(0.35)
+    window.calculate()
+    assert window._worker is not None
+    window._cancel_worker()
+    QCoreApplication.processEvents()
+    assert window._worker is None
+    assert window.calculate_button.isEnabled()
+    assert window.result is None
+
+    # restore() tolerates malformed numeric fields and cancels cleanly
+    window.restore(wfn_path, {"isovalue": "bad", "units": "kcal/mol"})
+    assert window.units_combo.currentText() == "kcal/mol"
+    assert window.wfn is not None
+
+    # Null plotter calls do not raise
+    view.draw_esp_surface(None, pv.Sphere(), [0.0], (-1.0, 1.0))
+    view.draw_extrema_markers(None, [])
+    window.close()
+
+
+def test_gui_cube_export(context, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    window = context.menus["Extensions/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    assert window.export_cube_button.isEnabled()
+
+    out_cube = tmp_path / "h2o_gui.cube"
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *_a, **_kw: (str(out_cube), "ESP Cube (*.cube)"),
+    )
+    window.spacing_spin.setValue(1.00)
+    window.padding_spin.setValue(2.0)
+    window.export_cube()
+    assert window._worker is not None
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+    assert out_cube.is_file()
+    assert f"Wrote {out_cube}" in context.messages
+    window.close()

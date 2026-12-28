@@ -67,6 +67,10 @@ def build_density_surface(
         raise ValueError("Isovalue must be positive.")
     if spacing <= 0:
         raise ValueError("Grid spacing must be positive.")
+    if padding < 0:
+        raise ValueError("Padding must be non-negative.")
+    if len(wfn.coords) == 0:
+        return None
 
     low = wfn.coords.min(axis=0) - padding
     high = wfn.coords.max(axis=0) + padding
@@ -105,6 +109,8 @@ def compute_surface_statistics(surface, values_au):
     kcal/mol), averages, variances, balance parameter nu, and internal charge
     separation Pi.
     """
+    if surface.n_cells > 0 and not surface.is_all_triangles:
+        surface = surface.triangulate()
     points = np.asarray(surface.points, dtype=float)
     values = np.asarray(values_au, dtype=float)
     if len(points) == 0 or len(values) != len(points):
@@ -181,19 +187,24 @@ def compute_surface_statistics(surface, values_au):
     }
 
 
-def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.5):
+def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.8):
     """Find local maxima and minima of *values_au* on the triangulated *surface*.
 
-    Extrema of the same kind within *merge_radius* Angstrom are merged, keeping
-    the more extreme point. Returns a list of dicts sorted with maxima
-    descending followed by minima ascending.
+    A vertex is kept only if it is maximal (or minimal) among all surface vertices
+    within *merge_radius* Angstrom, suppressing marching-cubes discretization ripples
+    on flat regions such as aromatic pi clouds. Extrema of the same kind within
+    *merge_radius* Angstrom are merged, keeping the more extreme point.
     """
+    if surface.n_cells > 0 and not surface.is_all_triangles:
+        surface = surface.triangulate()
     points = np.asarray(surface.points, dtype=float)
     values = np.asarray(values_au, dtype=float)
     faces = np.asarray(surface.faces, dtype=int).reshape(-1, 4)[:, 1:]
     n = len(points)
     if n == 0 or len(faces) == 0:
         return []
+    if len(values) != n:
+        raise ValueError("Surface vertices and ESP values must have the same length.")
 
     neighbors = [set() for _ in range(n)]
     for a, b, c in faces:
@@ -201,6 +212,9 @@ def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.5):
         neighbors[b].update((a, c))
         neighbors[c].update((a, b))
 
+    # Pre-filter by 1-ring mesh neighbors, then verify over the full merge_radius ball.
+    use_ball = merge_radius > 0.0
+    r2 = float(merge_radius) ** 2
     raw_max, raw_min = [], []
     for i, nbrs in enumerate(neighbors):
         if not nbrs:
@@ -208,8 +222,19 @@ def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.5):
         nbr_vals = values[list(nbrs)]
         vi = values[i]
         if vi >= nbr_vals.max() and vi > nbr_vals.min():
-            raw_max.append(i)
-        elif vi <= nbr_vals.min() and vi < nbr_vals.max():
+            if (
+                not use_ball
+                or vi >= values[np.sum((points - points[i]) ** 2, axis=1) <= r2].max()
+            ):
+                raw_max.append(i)
+        elif (
+            vi <= nbr_vals.min()
+            and vi < nbr_vals.max()
+            and (
+                not use_ball
+                or vi <= values[np.sum((points - points[i]) ** 2, axis=1) <= r2].min()
+            )
+        ):
             raw_min.append(i)
 
     def _merge(indices, descending):

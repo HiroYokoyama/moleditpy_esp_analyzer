@@ -34,6 +34,8 @@ def draw_esp_surface(
     fmt="%.3f",
 ):
     """Draw *surface* colored by *values* within *limits* on *plotter*."""
+    if plotter is None:
+        return
     clear_esp_surface(plotter)
     mesh = surface.copy()
     mesh.point_data["V"] = np.asarray(values, dtype=float)
@@ -57,9 +59,11 @@ def draw_esp_surface(
 
 
 def draw_extrema_markers(plotter, extrema, radius=0.14):
-    """Draw spheres at local surface maxima (red) and minima (blue)."""
+    """Draw spheres at local surface maxima (blue) and minima (red)."""
     import pyvista as pv
 
+    if plotter is None:
+        return
     clear_extrema_markers(plotter)
     max_pts = [
         (e["x_ang"], e["y_ang"], e["z_ang"]) for e in extrema if e["kind"] == "Max"
@@ -72,7 +76,7 @@ def draw_extrema_markers(plotter, extrema, radius=0.14):
         cloud = pv.PolyData(np.array(max_pts, dtype=float))
         plotter.add_mesh(
             cloud.glyph(geom=sphere, scale=False, orient=False),
-            color="#d62728",
+            color="#1f77b4",
             smooth_shading=True,
             name=ACTOR_MAXIMA,
         )
@@ -80,7 +84,7 @@ def draw_extrema_markers(plotter, extrema, radius=0.14):
         cloud = pv.PolyData(np.array(min_pts, dtype=float))
         plotter.add_mesh(
             cloud.glyph(geom=sphere, scale=False, orient=False),
-            color="#1f77b4",
+            color="#d62728",
             smooth_shading=True,
             name=ACTOR_MINIMA,
         )

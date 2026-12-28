@@ -263,3 +263,226 @@ def test_outside_cores_helper():
     assert keep[: len(outer)].all()
     assert not keep[len(outer) :].any()
     assert HARTREE_TO_KCAL == pytest.approx(627.509474, rel=1e-6)
+
+
+def test_benzene_and_water_surface_extrema_no_ripples():
+    """Radius-based extrema detection gives 6 Max / 2 Min for benzene and 2 Max / 1 Min for H2O."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.surface import build_density_surface, find_surface_extrema
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    benzene = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    surf_b = build_density_surface(benzene, isovalue=0.001, spacing=0.25)
+    vals_b = ElectrostaticPotential(benzene).evaluate(surf_b.points / BOHR_TO_ANGSTROM)
+    ext_b = find_surface_extrema(surf_b, vals_b, wfn=benzene)
+    max_b = [e for e in ext_b if e["kind"] == "Max"]
+    min_b = [e for e in ext_b if e["kind"] == "Min"]
+    assert len(max_b) == 6 and all(e["value_au"] > 0.02 for e in max_b)
+    assert len(min_b) == 2 and all(e["value_au"] < -0.03 for e in min_b)
+
+    h2o = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    surf_w = build_density_surface(h2o, isovalue=0.001, spacing=0.25)
+    vals_w = ElectrostaticPotential(h2o).evaluate(surf_w.points / BOHR_TO_ANGSTROM)
+    ext_w = find_surface_extrema(surf_w, vals_w, wfn=h2o)
+    max_w = [e for e in ext_w if e["kind"] == "Max"]
+    min_w = [e for e in ext_w if e["kind"] == "Min"]
+    assert len(max_w) == 2 and len(min_w) == 1
+
+
+def test_ghost_atom_and_g_primitive_poisson():
+    """Ghost atom (Z=0) with g-type Cartesian primitive satisfies Poisson's equation."""
+    # Two primitives: s on center 0 (Z=0 ghost) and g (type 21: x^4) on center 1 (Z=0)
+    wfn = Wavefunction(
+        symbols=["Bq", "Bq"],
+        coords=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        charges=[0.0, 0.0],
+        centers=[0, 1],
+        types=[1, 21],
+        exponents=[0.4, 0.35],
+        coefficients=[[0.5, 0.3]],
+        occ=[2.0],
+    )
+    esp = ElectrostaticPotential(wfn)
+    probe = np.array([1.2, 0.6, -0.5])
+    lap_v = _numerical_laplacian(esp, probe, h=1e-4)
+    rho = float(wfn.density([probe])[0])
+    np.testing.assert_allclose(lap_v, 4.0 * math.pi * rho, rtol=1e-4, atol=1e-6)
+
+
+def test_surface_statistics_and_extrema_edge_cases():
+    """All-positive/negative, degenerate triangles, quad meshes, constant and coarse surfaces."""
+    pv = pytest.importorskip("pyvista")
+
+    # Quad mesh (Cube) should be auto-triangulated
+    cube = pv.Cube()
+    assert not cube.is_all_triangles
+    pos_vals = np.full(cube.n_points, 0.05)
+    stats_pos = compute_surface_statistics(cube, pos_vals)
+    assert stats_pos["pos_area_ang2"] == pytest.approx(stats_pos["area_ang2"])
+    assert stats_pos["neg_area_ang2"] == 0.0
+    assert stats_pos["v_neg_mean_au"] == 0.0
+    assert stats_pos["nu"] == 0.0
+    # Constant surface has no extrema
+    assert find_surface_extrema(cube, pos_vals) == []
+
+    # All-negative surface
+    neg_vals = np.full(cube.n_points, -0.04)
+    stats_neg = compute_surface_statistics(cube, neg_vals)
+    assert stats_neg["pos_area_ang2"] == 0.0
+    assert stats_neg["neg_area_ang2"] == pytest.approx(stats_neg["area_ang2"])
+    assert stats_neg["v_pos_mean_au"] == 0.0
+
+    # Degenerate zero-area triangle
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    faces = np.array([3, 0, 1, 2])
+    degen = pv.PolyData(pts, faces)
+    stats_degen = compute_surface_statistics(degen, np.array([-0.1, 0.0, 0.2]))
+    assert stats_degen["area_ang2"] == 0.0
+    assert math.isfinite(stats_degen["v_mean_au"])
+
+    # Coarse mesh where merge_radius=0 or larger than spacing still finds true max/min
+    sphere = pv.Sphere(radius=3.0, theta_resolution=8, phi_resolution=8)
+    z_vals = np.asarray(sphere.points[:, 2], dtype=float)
+    ext_zero_r = find_surface_extrema(sphere, z_vals, merge_radius=0.0)
+    assert {e["kind"] for e in ext_zero_r} == {"Max", "Min"}
+    ext_small_r = find_surface_extrema(sphere, z_vals, merge_radius=0.2)
+    assert {e["kind"] for e in ext_small_r} == {"Max", "Min"}
+
+    # Empty wavefunction returns None
+    empty_wfn = Wavefunction([], np.zeros((0, 3)), [], [], [], [], np.zeros((0, 0)), [])
+    assert build_density_surface(empty_wfn) is None
+
+
+def test_disk_cache_roundtrip_and_invalidation(tmp_path):
+    """Disk cache roundtrips mesh/values/stats/extrema and invalidates on any key change."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.cache import load_cached_result, save_cached_result
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    src = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    wfn_copy = tmp_path / "h2o.wfn"
+    with open(src, "rb") as handle:
+        wfn_copy.write_bytes(handle.read())
+
+    wfn = read_wfn(str(wfn_copy))
+    surface = build_density_surface(wfn, isovalue=0.001, spacing=0.45, padding=4.5)
+    vals = ElectrostaticPotential(wfn).evaluate(surface.points / BOHR_TO_ANGSTROM)
+    stats = compute_surface_statistics(surface, vals)
+    extrema = find_surface_extrema(surface, vals, wfn=wfn)
+    result = {
+        "surface": surface,
+        "values_au": vals,
+        "stats": stats,
+        "extrema": extrema,
+        "isovalue": 0.001,
+        "spacing": 0.45,
+        "padding": 4.5,
+    }
+
+    cache_dir = str(tmp_path / "cache")
+    assert (
+        load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir) is None
+    )
+    saved_path = save_cached_result(str(wfn_copy), result, cache_dir=cache_dir)
+    assert saved_path is not None and os.path.isfile(saved_path)
+
+    loaded = load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir)
+    assert loaded is not None
+    np.testing.assert_allclose(loaded["surface"].points, surface.points)
+    np.testing.assert_array_equal(loaded["surface"].faces, surface.faces)
+    np.testing.assert_allclose(loaded["values_au"], vals)
+    assert loaded["stats"] == stats
+    assert isinstance(loaded["stats"]["min_point_ang"], tuple)
+    assert loaded["extrema"] == extrema
+
+    # Parameter or version change invalidates cache
+    assert (
+        load_cached_result(str(wfn_copy), 0.002, 0.45, 4.5, cache_dir=cache_dir) is None
+    )
+    assert (
+        load_cached_result(str(wfn_copy), 0.001, 0.40, 4.5, cache_dir=cache_dir) is None
+    )
+    assert (
+        load_cached_result(
+            str(wfn_copy), 0.001, 0.45, 4.5, version="9.9.9", cache_dir=cache_dir
+        )
+        is None
+    )
+
+    # Corrupting the cache file degrades gracefully to None
+    with open(saved_path, "wb") as handle:
+        handle.write(b"not-a-valid-npz")
+    assert (
+        load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir) is None
+    )
+
+    # Modifying the source .wfn file changes the SHA-256 key
+    save_cached_result(str(wfn_copy), result, cache_dir=cache_dir)
+    wfn_copy.write_bytes(wfn_copy.read_bytes() + b"\n")
+    assert (
+        load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir) is None
+    )
+
+
+@pytest.mark.parametrize("kind", ["esp", "density"])
+def test_gaussian_cube_export(tmp_path, kind):
+    """Gaussian .cube writer outputs valid Bohr header, 6-per-line layout, and exact values."""
+    from esp_analyzer.cube import export_gaussian_cube
+
+    wfn = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    out = tmp_path / f"h2o_{kind}.cube"
+    ok = export_gaussian_cube(
+        str(out), wfn, spacing=1.2, padding=2.0, kind=kind, source_name="h2o_631gd.wfn"
+    )
+    assert ok is True
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert len(lines) > 10
+    assert "h2o_631gd.wfn" in lines[1]
+
+    n_atoms, ox, oy, oz = lines[2].split()
+    assert int(n_atoms) == len(wfn.symbols)
+    origin = np.array([float(ox), float(oy), float(oz)])
+
+    nx, dx, _, _ = lines[3].split()
+    ny, _, dy, _ = lines[4].split()
+    nz, _, _, dz = lines[5].split()
+    nx, ny, nz = int(nx), int(ny), int(nz)
+    spacing = np.array([float(dx), float(dy), float(dz)])
+    np.testing.assert_allclose(spacing, [1.2, 1.2, 1.2], atol=1e-6)
+
+    # Atom lines
+    atom_lines = lines[6 : 6 + len(wfn.symbols)]
+    assert int(atom_lines[0].split()[0]) == 8  # Oxygen
+
+    # Data lines: at most 6 values per line
+    data_lines = lines[6 + len(wfn.symbols) :]
+    values = []
+    for line in data_lines:
+        tokens = line.split()
+        assert 1 <= len(tokens) <= 6
+        values.extend(float(t) for t in tokens)
+    assert len(values) == nx * ny * nz
+    grid = np.array(values).reshape(nx, ny, nz)
+
+    # Spot-check (ix, iy, iz) = (1, 2, 1) against direct evaluation
+    ix, iy, iz = 1, min(2, ny - 1), 1
+    pt = origin + np.array([ix, iy, iz]) * spacing
+    if kind == "esp":
+        expected = float(ElectrostaticPotential(wfn).evaluate([pt])[0])
+    else:
+        expected = float(wfn.density([pt])[0])
+    np.testing.assert_allclose(grid[ix, iy, iz], expected, rtol=1e-4, atol=1e-5)
+
+    # Cancellation via progress returns False
+    cancelled = tmp_path / f"cancelled_{kind}.cube"
+    assert (
+        export_gaussian_cube(
+            str(cancelled),
+            wfn,
+            spacing=1.2,
+            padding=2.0,
+            kind=kind,
+            progress=lambda _f: False,
+        )
+        is False
+    )

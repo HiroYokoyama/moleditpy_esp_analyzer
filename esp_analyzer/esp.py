@@ -201,6 +201,8 @@ class ElectrostaticPotential:
                 separation = centre_i - centre_j
                 squared = float(separation @ separation)
                 size = largest * 2.0 * math.pi / p
+                if la + lb > 0:
+                    size *= (1.0 + math.sqrt(squared) + 1.0 / math.sqrt(p)) ** (la + lb)
                 if size * math.exp(-a * b / p * squared) < _THRESHOLD:
                     continue
                 centre = (a * centre_i + b * centre_j) / p
