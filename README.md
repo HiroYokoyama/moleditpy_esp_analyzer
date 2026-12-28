@@ -12,8 +12,6 @@ MoleditPy plugin for exact quantum-mechanical electrostatic potential (ESP) anal
 
 ![3D ESP Isosurface of Benzene](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_esp_analyzer/main/img/esp_3d.png)
 
-![ESP Analyzer Dialog](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_esp_analyzer/main/img/esp_dialog.png)
-
 ## Features
 
 - Reads `.wfn` and `.wfx` wavefunction files (s to g Cartesian Gaussians, including `.wfx` EDF core densities for ECP calculations).
