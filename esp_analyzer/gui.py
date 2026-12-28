@@ -28,9 +28,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import PLUGIN_NAME, PLUGIN_VERSION, cache, view
+from . import PLUGIN_NAME, PLUGIN_VERSION, view
 from .cube import export_gaussian_cube
-from .esp import ElectrostaticPotential
+from .esp import ElectrostaticPotential, validate_wavefunction
 from .surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
@@ -354,6 +354,8 @@ class EspDialog(QDialog):
         calc_row.addWidget(self.padding_spin)
         calc_row.addStretch(1)
         layout.addWidget(calc_group)
+        for spin in (self.isovalue_spin, self.spacing_spin, self.padding_spin):
+            spin.valueChanged.connect(self._mark_stale)
 
         # Display controls
         vis_group = QGroupBox("3D Display")
@@ -467,6 +469,16 @@ class EspDialog(QDialog):
         """Read a .wfn/.wfx file and display its molecule in MoleditPy."""
         try:
             wfn = read_wfn(path)
+            validate_wavefunction(wfn)
+        except IndexError:
+            # Out-of-range primitive type numbers fail inside the shared
+            # reader while building powers; present it cleanly here.
+            QMessageBox.warning(
+                self,
+                PLUGIN_NAME,
+                "The file has functions beyond g, which are not supported.",
+            )
+            return False
         except (OSError, WfnError) as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return False
@@ -476,9 +488,8 @@ class EspDialog(QDialog):
         self.wfn = wfn
         self.path = path
         self.result = None
-        self.export_button.setEnabled(False)
         self.calculate_button.setEnabled(True)
-        self.export_cube_button.setEnabled(True)
+        self._sync_export_buttons()
         self.table.setRowCount(0)
         self.summary_label.setText(
             f"Loaded {len(wfn.symbols)} atoms, {len(wfn.occupations)} orbitals, "
@@ -502,8 +513,48 @@ class EspDialog(QDialog):
         finally:
             self.opening = False
 
+    def _result_is_stale(self):
+        """Whether the shown result was computed with other parameters."""
+        if self.result is None:
+            return False
+        current = (
+            self.isovalue_spin.value(),
+            self.spacing_spin.value(),
+            self.padding_spin.value(),
+        )
+        used = (
+            self.result.get("isovalue"),
+            self.result.get("spacing"),
+            self.result.get("padding"),
+        )
+        return current != used
+
+    def _sync_export_buttons(self):
+        """CSV needs a current result; cube export recomputes from the wfn.
+
+        A stale surface result therefore blocks only the CSV export. Cube
+        export uses the current spacing/padding (the isovalue is irrelevant
+        to it), so it stays available whenever no worker is busy.
+        """
+        busy = self._worker is not None
+        stale = self._result_is_stale()
+        self.export_button.setEnabled(
+            self.result is not None and not stale and not busy
+        )
+        self.export_cube_button.setEnabled(self.wfn is not None and not busy)
+
+    def _mark_stale(self):
+        """Block CSV export and warn when parameters no longer match."""
+        self._sync_export_buttons()
+        if self._result_is_stale():
+            self.context.show_status_message(
+                "ESP Analyzer: parameters changed; shown results are stale "
+                "and cannot be exported as CSV. Click Calculate ESP to "
+                "recompute. Cube export uses the current spacing/padding."
+            )
+
     def calculate(self):
-        """Start background ESP calculation, or load immediately from disk cache."""
+        """Start background ESP calculation."""
         if self.wfn is None:
             return
         self._cancel_worker()
@@ -511,15 +562,10 @@ class EspDialog(QDialog):
         spacing = self.spacing_spin.value()
         padding = self.padding_spin.value()
 
-        cached = cache.load_cached_result(self.path, isovalue, spacing, padding)
-        if cached is not None:
-            self._apply_result(cached, cached=True)
-            return
-
         self.calculate_button.setEnabled(False)
-        self.export_cube_button.setEnabled(False)
         worker = EspWorker(self.wfn, isovalue, spacing, padding, self)
         self._worker = worker
+        self._sync_export_buttons()
         worker.progress.connect(self._on_progress)
         worker.succeeded.connect(self._on_succeeded)
         worker.failed.connect(self._on_failed)
@@ -569,7 +615,7 @@ class EspDialog(QDialog):
                 worker.wait()
         self._close_progress()
         self.calculate_button.setEnabled(self.wfn is not None)
-        self.export_cube_button.setEnabled(self.wfn is not None)
+        self._sync_export_buttons()
 
     def _on_progress(self, stage, percent):
         if self._worker is None or self.sender() is not self._worker:
@@ -578,25 +624,23 @@ class EspDialog(QDialog):
             self._progress.setLabelText(stage)
             self._progress.setValue(percent)
 
-    def _apply_result(self, result, cached=False):
+    def _apply_result(self, result):
         self.result = result
-        self.export_button.setEnabled(True)
+        self._sync_export_buttons()
         self._sync_range_controls()
         self._populate_results()
         self._redraw()
         self.context.mark_project_modified()
-        suffix = " (cached)" if cached else ""
         self.context.show_status_message(
             f"ESP Analyzer: V_min = {result['stats']['v_min_au']:.4f} a.u., "
-            f"V_max = {result['stats']['v_max_au']:.4f} a.u.{suffix}"
+            f"V_max = {result['stats']['v_max_au']:.4f} a.u."
         )
+        self._mark_stale()
 
     def _on_succeeded(self, result):
         if self._worker is None or self.sender() is not self._worker:
             return
-        if self.path:
-            cache.save_cached_result(self.path, result)
-        self._apply_result(result, cached=False)
+        self._apply_result(result)
 
     def _on_cube_succeeded(self, path):
         if self._worker is None or self.sender() is not self._worker:
@@ -615,7 +659,7 @@ class EspDialog(QDialog):
         self._worker = None
         self._close_progress()
         self.calculate_button.setEnabled(self.wfn is not None)
-        self.export_cube_button.setEnabled(self.wfn is not None)
+        self._sync_export_buttons()
 
     def _use_kcal(self):
         return self.units_combo.currentText() == "kcal/mol"
@@ -739,7 +783,15 @@ class EspDialog(QDialog):
             plotter.render()
 
     def export_results(self):
-        if self.result is None:
+        if self._worker is not None:
+            self.context.show_status_message(
+                "ESP Analyzer: calculation in progress; CSV export is "
+                "available when it finishes."
+            )
+            return
+        if self.result is None or self._result_is_stale():
+            if self._result_is_stale():
+                self._mark_stale()
             return
         default_dir = os.path.dirname(self.path) if self.path else ""
         path, _ = QFileDialog.getSaveFileName(
@@ -763,8 +815,19 @@ class EspDialog(QDialog):
         self.context.show_status_message(f"Wrote {path}")
 
     def export_cube(self):
-        """Export the ESP or electron-density 3D grid as a Gaussian .cube file."""
+        """Export the ESP or electron-density 3D grid as a Gaussian .cube file.
+
+        The grid is recomputed with the current spacing/padding, so a stale
+        surface result does not block this. A running worker does: starting
+        a cube export must never silently cancel a calculation.
+        """
         if self.wfn is None:
+            return
+        if self._worker is not None:
+            self.context.show_status_message(
+                "ESP Analyzer: calculation in progress; cube export is "
+                "available when it finishes."
+            )
             return
         default_dir = os.path.dirname(self.path) if self.path else ""
         stem = (
@@ -782,10 +845,14 @@ class EspDialog(QDialog):
         )
         if not path:
             return
+        if self._worker is not None:
+            self.context.show_status_message(
+                "ESP Analyzer: calculation in progress; cube export is "
+                "available when it finishes."
+            )
+            return
         kind = "density" if selected == rho_filter else "esp"
-        self._cancel_worker()
         self.calculate_button.setEnabled(False)
-        self.export_cube_button.setEnabled(False)
         worker = CubeExportWorker(
             path,
             self.wfn,
@@ -796,6 +863,7 @@ class EspDialog(QDialog):
             parent=self,
         )
         self._worker = worker
+        self._sync_export_buttons()
         worker.progress.connect(self._on_progress)
         worker.succeeded.connect(self._on_cube_succeeded)
         worker.failed.connect(self._on_failed)

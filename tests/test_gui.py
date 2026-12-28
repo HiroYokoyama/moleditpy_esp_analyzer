@@ -14,7 +14,7 @@ pv = pytest.importorskip("pyvista")
 from PySide6.QtCore import QCoreApplication
 
 import esp_analyzer as plugin
-from esp_analyzer import cache, view
+from esp_analyzer import view
 from esp_analyzer.gui import EspDialog, export_csv, shortened
 from esp_analyzer.surface import HARTREE_TO_KCAL
 
@@ -113,8 +113,7 @@ class FakeContext:
 
 
 @pytest.fixture
-def context(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr(cache, "DEFAULT_CACHE_DIR", str(tmp_path / "esp_cache"))
+def context(qapp):
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
@@ -158,10 +157,21 @@ def test_full_esp_workflow_and_controls(context, tmp_path):
     assert window.table.rowCount() >= 2
     assert context.modified >= 1
 
-    # Second calculate with identical params loads synchronously from disk cache
-    window.calculate()
+    # Changing a parameter marks the shown result stale and blocks CSV
+    # export, but cube export recomputes with current spacing/padding
+    # (isovalue is irrelevant to it) and stays available.
+    assert window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
+    window.isovalue_spin.setValue(0.0020)
+    assert "stale" in context.messages[-1]
+    assert not window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
+    window.export_results()
     assert window._worker is None
-    assert context.messages[-1].endswith("(cached)")
+    # Restoring the computed parameters makes the result exportable again
+    window.isovalue_spin.setValue(0.0010)
+    assert window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
 
     # Switch units to kcal/mol and verify scalar bar updates
     window.units_combo.setCurrentText("kcal/mol")
@@ -236,6 +246,12 @@ def test_worker_cancellation_and_restore_safety(context):
     window.spacing_spin.setValue(0.35)
     window.calculate()
     assert window._worker is not None
+    # Direct export calls while busy must neither export nor cancel the worker
+    worker = window._worker
+    window.export_results()
+    window.export_cube()
+    assert window._worker is worker
+    assert not worker.isInterruptionRequested()
     window._cancel_worker()
     QCoreApplication.processEvents()
     assert window._worker is None

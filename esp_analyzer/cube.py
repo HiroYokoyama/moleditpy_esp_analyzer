@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from . import PLUGIN_VERSION
@@ -36,6 +38,12 @@ def write_gaussian_cube(
     X outer, Y middle, Z inner, with up to 6 values per line.
     """
     data = np.asarray(values_3d, dtype=float)
+    if not np.isfinite(data).all():
+        raise ValueError(
+            "Cube data holds non-finite values (a grid point may coincide "
+            "with a nucleus, where the ESP is singular); change the grid "
+            "spacing or padding."
+        )
     if data.ndim != 3:
         raise ValueError("Cube volumetric data must be a 3D array (nx, ny, nz).")
     nx, ny, nz = data.shape
@@ -93,10 +101,12 @@ def export_gaussian_cube(
     *spacing* and *padding* are in Bohr. *kind* is ``"esp"`` or ``"density"``.
     Returns True on completion, or False if cancelled via *progress*.
     """
-    if spacing <= 0:
-        raise ValueError("Grid spacing must be positive.")
-    if padding < 0:
-        raise ValueError("Padding must be non-negative.")
+    spacing = float(spacing)
+    padding = float(padding)
+    if not math.isfinite(spacing) or spacing <= 0:
+        raise ValueError("Grid spacing must be positive and finite.")
+    if not math.isfinite(padding) or padding < 0:
+        raise ValueError("Padding must be non-negative and finite.")
     if kind not in ("esp", "density"):
         raise ValueError("Cube export kind must be 'esp' or 'density'.")
     if len(wfn.coords) == 0:

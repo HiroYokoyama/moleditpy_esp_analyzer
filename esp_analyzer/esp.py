@@ -102,6 +102,82 @@ def _indices(order):
     ]
 
 
+def validate_wavefunction(wfn):
+    """Reject unphysical values the canonical reader passes through.
+
+    wavefunction.py is shared verbatim across plugins and must not diverge,
+    so the checks live here, on the loaded object. Primitive type numbers
+    are not stored on the object (only their powers), so an out-of-range
+    type surfaces as IndexError while reading; the GUI load path turns
+    that into a clean message.
+    """
+    from .wavefunction import WfnError
+
+    coords = np.asarray(wfn.coords, dtype=float)
+    charges = np.asarray(wfn.charges, dtype=float)
+    centers = np.asarray(wfn.centers)
+    exponents = np.asarray(wfn.exponents, dtype=float)
+    powers = np.asarray(wfn.powers)
+    coefficients = np.asarray(wfn.coefficients, dtype=float)
+    occupations = np.asarray(wfn.occupations, dtype=float)
+    core_centers = np.asarray(wfn.core_centers)
+    core_exponents = np.asarray(wfn.core_exponents, dtype=float)
+    core_coefficients = np.asarray(wfn.core_coefficients, dtype=float)
+
+    if coords.ndim != 2 or coords.shape[1:] != (3,) or len(coords) == 0:
+        raise WfnError("The wavefunction has no atomic coordinates.")
+    if charges.shape != (len(coords),):
+        raise WfnError("The wavefunction nuclear charges do not match its atoms.")
+    n_primitives = len(exponents)
+    if (
+        exponents.ndim != 1
+        or centers.shape != (n_primitives,)
+        or powers.shape != (n_primitives, 3)
+    ):
+        raise WfnError("The wavefunction primitive functions are inconsistent.")
+    if (
+        coefficients.ndim != 2
+        or coefficients.shape[0] == 0
+        or coefficients.shape[1] == 0
+        or coefficients.shape[1] != n_primitives
+        or occupations.shape != (coefficients.shape[0],)
+    ):
+        raise WfnError(
+            "The wavefunction orbital coefficients and occupations are inconsistent."
+        )
+    if not (
+        core_centers.ndim == core_exponents.ndim == core_coefficients.ndim == 1
+        and len(core_centers) == len(core_exponents) == len(core_coefficients)
+    ):
+        raise WfnError("The wavefunction EDF core density is inconsistent.")
+
+    for values in (
+        coords,
+        charges,
+        exponents,
+        coefficients,
+        occupations,
+        core_exponents,
+        core_coefficients,
+    ):
+        if not np.isfinite(values).all():
+            raise WfnError("The wavefunction holds values that are not numbers.")
+    if len(exponents) and (exponents <= 0).any():
+        raise WfnError("Primitive exponents must be positive.")
+    if len(core_exponents) and (core_exponents <= 0).any():
+        raise WfnError("EDF core exponents must be positive.")
+    if (occupations < 0).any():
+        raise WfnError("Orbital occupations must not be negative.")
+    if len(centers) and (centers.min() < 0 or centers.max() >= len(coords)):
+        raise WfnError("A function of the file belongs to no atom.")
+    if len(core_centers) and (
+        core_centers.min() < 0 or core_centers.max() >= len(coords)
+    ):
+        raise WfnError("An EDF core function of the file belongs to no atom.")
+    if len(powers) and (powers < 0).any():
+        raise WfnError("The file has functions beyond g, which are not supported.")
+
+
 def _group_primitives(wfn):
     """Group primitives by (center, exponent, total angular momentum L)."""
     grouped = {}
@@ -142,6 +218,7 @@ class ElectrostaticPotential:
     """
 
     def __init__(self, wfn, stop=None):
+        validate_wavefunction(wfn)
         self.charges = self._nuclear_charges(wfn)
         self.nuclei = np.asarray(wfn.coords, dtype=float).reshape(-1, 3)
         density = (wfn.coefficients.T * wfn.occupations) @ wfn.coefficients
@@ -300,15 +377,18 @@ class ElectrostaticPotential:
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         if len(points) == 0:
             return np.zeros(0, dtype=float)
+        potential = np.zeros(len(points), dtype=float)
         nonzero = self.charges != 0.0
         if nonzero.any():
-            distance = np.linalg.norm(
-                points[:, None, :] - self.nuclei[None, nonzero, :], axis=2
-            )
-            with np.errstate(divide="ignore"):
-                potential = (self.charges[nonzero] / distance).sum(axis=1)
-        else:
-            potential = np.zeros(len(points), dtype=float)
+            for start in range(0, len(points), 2000):
+                part = points[start : start + 2000]
+                distance = np.linalg.norm(
+                    part[:, None, :] - self.nuclei[None, nonzero, :], axis=2
+                )
+                with np.errstate(divide="ignore"):
+                    potential[start : start + 2000] = (
+                        self.charges[nonzero] / distance
+                    ).sum(axis=1)
         chunks = [slice(i, i + 2000) for i in range(0, len(points), 2000)]
         jobs = [
             (chunk, task)
