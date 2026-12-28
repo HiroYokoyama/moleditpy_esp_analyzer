@@ -83,6 +83,8 @@ def build_density_surface(
     )
     points_bohr = np.asarray(grid.points, dtype=float) / BOHR_TO_ANGSTROM
     total = len(points_bohr)
+    if total == 0:
+        return None
     rho = np.empty(total, dtype=float)
     chunk_size = max(1000, 1_500_000 // max(1, len(wfn.exponents)))
     for start in range(0, total, chunk_size):

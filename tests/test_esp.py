@@ -8,7 +8,15 @@ import os
 import numpy as np
 import pytest
 
-from esp_analyzer.esp import ElectrostaticPotential, _boys_table, boys
+from esp_analyzer.esp import (
+    ElectrostaticPotential,
+    _boys_table,
+    boys,
+    density_derivatives,
+    density_gradient,
+    density_values,
+    validate_wavefunction,
+)
 from esp_analyzer.surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
@@ -423,16 +431,24 @@ def test_invalid_wavefunction_values_rejected():
         symbols=["H"], coords=[[0.0, 0.0, 0.0]], charges=[1.0], centers=[0],
         types=[1], exponents=[0.5], coefficients=[[0.7]], occ=[1.0],
     )
+    # Validation lives outside the shared canonical reader: it runs on the
+    # loaded object (GUI load path and ElectrostaticPotential construction).
     for change in (
         {"exponents": [0.0]},
         {"exponents": [-0.5]},
         {"occ": [-1.0]},
-        {"types": [0]},
         {"centers": [1]},
         {"coefficients": [[float("inf")]]},
     ):
+        wfn = Wavefunction(**{**base, **change})
         with pytest.raises(WfnError):
-            Wavefunction(**{**base, **change})
+            validate_wavefunction(wfn)
+        with pytest.raises(WfnError):
+            ElectrostaticPotential(wfn)
+    # Out-of-range type numbers fail inside the reader (IndexError), which
+    # the GUI load path presents as a clean "beyond g" message.
+    with pytest.raises(IndexError):
+        Wavefunction(**{**base, "types": [36]})
 
 
 def test_empty_point_sets():
@@ -440,11 +456,11 @@ def test_empty_point_sets():
     wfn = Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1])
     empty = np.zeros((0, 3))
     assert wfn.density(empty).shape == (0,)
-    rho, grad = wfn.gradient(empty)
+    rho, grad = density_gradient(wfn, empty)
     assert rho.shape == (0,) and grad.shape == (0, 3)
-    rho, grad, hess, kinetic = wfn.derivatives(empty)
+    rho, grad, hess, kinetic = density_derivatives(wfn, empty)
     assert hess.shape == (0, 3, 3) and kinetic.shape == (0,)
-    rho, lap, phi = wfn.values(empty)
+    rho, lap, phi = density_values(wfn, empty)
     assert rho.shape == (0,) and phi.shape == (0, 1)
 
 

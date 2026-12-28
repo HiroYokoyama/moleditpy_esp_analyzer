@@ -166,30 +166,11 @@ class Wavefunction:
         self.charges = np.asarray(charges, dtype=float)
         self.centers = np.asarray(centers, dtype=int)  # zero-based
         self.exponents = np.asarray(exponents, dtype=float)
-        types = np.asarray(types, dtype=int)
+        self.powers = np.array([TYPE_POWERS[t - 1] for t in types], dtype=int)
         self.coefficients = np.asarray(
             coefficients, dtype=float
         )  # (orbital, primitive)
         self.occupations = np.asarray(occ, dtype=float)
-        if not (
-            np.isfinite(self.coords).all()
-            and np.isfinite(self.charges).all()
-            and np.isfinite(self.exponents).all()
-            and np.isfinite(self.coefficients).all()
-            and np.isfinite(self.occupations).all()
-        ):
-            raise WfnError("The wavefunction holds values that are no numbers.")
-        if len(self.exponents) and (self.exponents <= 0).any():
-            raise WfnError("Primitive exponents must be positive.")
-        if len(self.occupations) and (self.occupations < 0).any():
-            raise WfnError("Orbital occupations must not be negative.")
-        if len(types) and (types.min() < 1 or types.max() > len(TYPE_POWERS)):
-            raise WfnError("The file has functions beyond g, which are not supported.")
-        if len(self.centers) and (
-            self.centers.min() < 0 or self.centers.max() >= len(self.coords)
-        ):
-            raise WfnError("A function of the file belongs to no atom.")
-        self.powers = np.array([TYPE_POWERS[t - 1] for t in types], dtype=int)
         self.title = ""
         self.energies = None  # of the orbitals, if the file has them
         self.spins = None  # "a", "b", "ab" or "?" for each orbital, if in the file
@@ -384,8 +365,6 @@ class Wavefunction:
             curve = 2 * (sum(d * d for d in first) + phi * curve) @ self.occupations
             out[1].append(curve)
             out[2].append(phi)
-        if not out[0]:
-            return np.zeros(0), np.zeros(0), np.zeros((0, len(self.occupations)))
         return tuple(np.concatenate(part) for part in out)
 
     def _fast_terms(self, points, curved):
@@ -478,8 +457,6 @@ class Wavefunction:
                 np.stack([2 * (weighted * d).sum(axis=1) for d in first], axis=1)
                 + core[1]
             )
-        if not rho:
-            return np.zeros(0), np.zeros((0, 3))
         return np.concatenate(rho), np.concatenate(grad)
 
     def derivatives(self, points):
@@ -504,8 +481,6 @@ class Wavefunction:
             )
             out[2].append(hessian + core[2])
             out[3].append(0.5 * sum((d * d) @ occ for d in first))
-        if not out[0]:
-            return np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3, 3)), np.zeros(0)
         return tuple(np.concatenate(part) for part in out)
 
 

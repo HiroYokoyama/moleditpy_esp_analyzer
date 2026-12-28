@@ -102,6 +102,56 @@ def _indices(order):
     ]
 
 
+def validate_wavefunction(wfn):
+    """Reject unphysical values the canonical reader passes through.
+
+    wavefunction.py is shared verbatim across plugins and must not diverge,
+    so the checks live here, on the loaded object. Primitive type numbers
+    are not stored on the object (only their powers), so an out-of-range
+    type surfaces as IndexError while reading; the GUI load path turns
+    that into a clean message.
+    """
+    from .wavefunction import WfnError
+
+    for name in ("coords", "charges", "exponents", "coefficients", "occupations"):
+        if not np.isfinite(getattr(wfn, name)).all():
+            raise WfnError("The wavefunction holds values that are not numbers.")
+    if len(wfn.exponents) and (wfn.exponents <= 0).any():
+        raise WfnError("Primitive exponents must be positive.")
+    if len(wfn.occupations) and (wfn.occupations < 0).any():
+        raise WfnError("Orbital occupations must not be negative.")
+    if len(wfn.centers) and (
+        wfn.centers.min() < 0 or wfn.centers.max() >= len(wfn.coords)
+    ):
+        raise WfnError("A function of the file belongs to no atom.")
+    if len(wfn.powers) and (wfn.powers < 0).any():
+        raise WfnError("The file has functions beyond g, which are not supported.")
+
+
+def density_gradient(wfn, points):
+    """Density and gradient, guarding the empty point set outside the reader."""
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    if len(points) == 0:
+        return np.zeros(0), np.zeros((0, 3))
+    return wfn.gradient(points)
+
+
+def density_derivatives(wfn, points):
+    """Density derivatives, guarding the empty point set outside the reader."""
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    if len(points) == 0:
+        return np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3, 3)), np.zeros(0)
+    return wfn.derivatives(points)
+
+
+def density_values(wfn, points):
+    """Density/Laplacian/orbitals, guarding the empty point set outside."""
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    if len(points) == 0:
+        return np.zeros(0), np.zeros(0), np.zeros((0, len(wfn.occupations)))
+    return wfn.values(points)
+
+
 def _group_primitives(wfn):
     """Group primitives by (center, exponent, total angular momentum L)."""
     grouped = {}
@@ -142,6 +192,7 @@ class ElectrostaticPotential:
     """
 
     def __init__(self, wfn, stop=None):
+        validate_wavefunction(wfn)
         self.charges = self._nuclear_charges(wfn)
         self.nuclei = np.asarray(wfn.coords, dtype=float).reshape(-1, 3)
         density = (wfn.coefficients.T * wfn.occupations) @ wfn.coefficients

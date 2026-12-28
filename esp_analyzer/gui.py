@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from . import PLUGIN_NAME, PLUGIN_VERSION, view
 from .cube import export_gaussian_cube
-from .esp import ElectrostaticPotential
+from .esp import ElectrostaticPotential, validate_wavefunction
 from .surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
@@ -469,6 +469,16 @@ class EspDialog(QDialog):
         """Read a .wfn/.wfx file and display its molecule in MoleditPy."""
         try:
             wfn = read_wfn(path)
+            validate_wavefunction(wfn)
+        except IndexError:
+            # Out-of-range primitive type numbers fail inside the shared
+            # reader while building powers; present it cleanly here.
+            QMessageBox.warning(
+                self,
+                PLUGIN_NAME,
+                "The file has functions beyond g, which are not supported.",
+            )
+            return False
         except (OSError, WfnError) as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return False
