@@ -527,3 +527,57 @@ def test_cube_export_rejects_singular_grid_point(tmp_path):
     with pytest.raises(ValueError, match="non-finite"):
         export_gaussian_cube(str(out), wfn, spacing=0.25, padding=6.0, kind="esp")
     assert not out.exists()
+
+
+def test_numerical_regression_points_and_full_surface():
+    """Pinned point-wise ESP and full-3D-surface regression values across four molecules."""
+    from esp_analyzer.surface import (
+        BOHR_TO_ANGSTROM,
+        build_density_surface,
+        compute_surface_statistics,
+        outer_surface,
+    )
+
+    cases = [
+        (
+            "h2o_631gd.wfn",
+            [[0.0, 0.0, 2.5], [2.0, 0.0, 0.0]],
+            [-0.0968365399, -0.0507409459],
+        ),
+        (
+            "benzene.wfn",
+            [[0.0, 0.0, 2.5], [4.0, 0.0, 0.0]],
+            [-0.0229244472, 0.8682882573],
+        ),
+        (
+            "cubane.wfn",
+            [[0.0, 0.0, 3.5], [2.5, 2.5, 2.5]],
+            [0.0384974418, 2.2654705084],
+        ),
+        (
+            "gaussian_hi_lanl2dz.wfx",
+            [[0.0, 0.0, 4.0], [3.0, 0.0, 0.0]],
+            [5.3697916736, 0.0282672064],
+        ),
+    ]
+    for fname, pts, exp_v in cases:
+        wfn = read_wfn(os.path.join(SAMPLES, fname))
+        vals = ElectrostaticPotential(wfn).evaluate(np.asarray(pts, dtype=float))
+        assert np.allclose(vals, exp_v, rtol=1e-7, atol=1e-9), fname
+
+    # Full 3D density-isosurface ESP regression on H2O and benzene
+    surf_cases = [
+        ("h2o_631gd.wfn", 0.35, 42.755001, -0.06605338, 0.07843059, 0.00075552),
+        ("benzene.wfn", 0.40, 125.451859, -0.03274177, 0.02314151, -0.00052281),
+    ]
+    for fname, sp, exp_area, exp_vmin, exp_vmax, exp_vmean in surf_cases:
+        wfn = read_wfn(os.path.join(SAMPLES, fname))
+        mesh = outer_surface(
+            build_density_surface(wfn, isovalue=0.001, spacing=sp), wfn.coords
+        )
+        vals = ElectrostaticPotential(wfn).evaluate(mesh.points / BOHR_TO_ANGSTROM)
+        st = compute_surface_statistics(mesh, vals)
+        assert st["area_ang2"] == pytest.approx(exp_area, rel=1e-4), fname
+        assert st["v_min_au"] == pytest.approx(exp_vmin, abs=1e-5), fname
+        assert st["v_max_au"] == pytest.approx(exp_vmax, abs=1e-5), fname
+        assert st["v_mean_au"] == pytest.approx(exp_vmean, abs=1e-5), fname
