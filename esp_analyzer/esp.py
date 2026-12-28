@@ -300,15 +300,18 @@ class ElectrostaticPotential:
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         if len(points) == 0:
             return np.zeros(0, dtype=float)
+        potential = np.zeros(len(points), dtype=float)
         nonzero = self.charges != 0.0
         if nonzero.any():
-            distance = np.linalg.norm(
-                points[:, None, :] - self.nuclei[None, nonzero, :], axis=2
-            )
-            with np.errstate(divide="ignore"):
-                potential = (self.charges[nonzero] / distance).sum(axis=1)
-        else:
-            potential = np.zeros(len(points), dtype=float)
+            for start in range(0, len(points), 2000):
+                part = points[start : start + 2000]
+                distance = np.linalg.norm(
+                    part[:, None, :] - self.nuclei[None, nonzero, :], axis=2
+                )
+                with np.errstate(divide="ignore"):
+                    potential[start : start + 2000] = (
+                        self.charges[nonzero] / distance
+                    ).sum(axis=1)
         chunks = [slice(i, i + 2000) for i in range(0, len(points), 2000)]
         jobs = [
             (chunk, task)

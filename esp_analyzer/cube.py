@@ -36,6 +36,12 @@ def write_gaussian_cube(
     X outer, Y middle, Z inner, with up to 6 values per line.
     """
     data = np.asarray(values_3d, dtype=float)
+    if not np.isfinite(data).all():
+        raise ValueError(
+            "Cube data holds non-finite values (a grid point may coincide "
+            "with a nucleus, where the ESP is singular); change the grid "
+            "spacing or padding."
+        )
     if data.ndim != 3:
         raise ValueError("Cube volumetric data must be a 3D array (nx, ny, nz).")
     nx, ny, nz = data.shape

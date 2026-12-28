@@ -115,6 +115,8 @@ def compute_surface_statistics(surface, values_au):
     values = np.asarray(values_au, dtype=float)
     if len(points) == 0 or len(values) != len(points):
         raise ValueError("Surface vertices and ESP values must be non-empty and match.")
+    if not np.isfinite(values).all():
+        raise ValueError("ESP values on the surface must be finite.")
 
     faces = np.asarray(surface.faces, dtype=int).reshape(-1, 4)[:, 1:]
     v0 = points[faces[:, 0]]
@@ -212,9 +214,27 @@ def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.8):
         neighbors[b].update((a, c))
         neighbors[c].update((a, b))
 
-    # Pre-filter by 1-ring mesh neighbors, then verify over the full merge_radius ball.
+    # Pre-filter by 1-ring mesh neighbors, then verify over the full merge_radius
+    # ball, looked up in a uniform grid so large surfaces stay near-linear.
     use_ball = merge_radius > 0.0
     r2 = float(merge_radius) ** 2
+    cells = {}
+    if use_ball:
+        for idx, cell in enumerate(np.floor(points / merge_radius).astype(int)):
+            cells.setdefault(tuple(cell), []).append(idx)
+
+    def ball_values(i):
+        cell = np.floor(points[i] / merge_radius).astype(int)
+        near = [
+            idx
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for dz in (-1, 0, 1)
+            for idx in cells.get((cell[0] + dx, cell[1] + dy, cell[2] + dz), ())
+        ]
+        near = np.asarray(near, dtype=int)
+        return values[near[np.sum((points[near] - points[i]) ** 2, axis=1) <= r2]]
+
     raw_max, raw_min = [], []
     for i, nbrs in enumerate(neighbors):
         if not nbrs:
@@ -222,20 +242,11 @@ def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.8):
         nbr_vals = values[list(nbrs)]
         vi = values[i]
         if vi >= nbr_vals.max() and vi > nbr_vals.min():
-            if (
-                not use_ball
-                or vi >= values[np.sum((points - points[i]) ** 2, axis=1) <= r2].max()
-            ):
+            if not use_ball or vi >= ball_values(i).max():
                 raw_max.append(i)
-        elif (
-            vi <= nbr_vals.min()
-            and vi < nbr_vals.max()
-            and (
-                not use_ball
-                or vi <= values[np.sum((points - points[i]) ** 2, axis=1) <= r2].min()
-            )
-        ):
-            raw_min.append(i)
+        elif vi <= nbr_vals.min() and vi < nbr_vals.max():
+            if not use_ball or vi <= ball_values(i).min():
+                raw_min.append(i)
 
     def _merge(indices, descending):
         ordered = sorted(indices, key=lambda idx: values[idx], reverse=descending)

@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import PLUGIN_NAME, PLUGIN_VERSION, cache, view
+from . import PLUGIN_NAME, PLUGIN_VERSION, view
 from .cube import export_gaussian_cube
 from .esp import ElectrostaticPotential
 from .surface import (
@@ -354,6 +354,8 @@ class EspDialog(QDialog):
         calc_row.addWidget(self.padding_spin)
         calc_row.addStretch(1)
         layout.addWidget(calc_group)
+        for spin in (self.isovalue_spin, self.spacing_spin, self.padding_spin):
+            spin.valueChanged.connect(self._mark_stale)
 
         # Display controls
         vis_group = QGroupBox("3D Display")
@@ -502,19 +504,34 @@ class EspDialog(QDialog):
         finally:
             self.opening = False
 
+    def _mark_stale(self):
+        """Warn that shown results no longer match the parameter controls."""
+        if self.result is None:
+            return
+        current = (
+            self.isovalue_spin.value(),
+            self.spacing_spin.value(),
+            self.padding_spin.value(),
+        )
+        used = (
+            self.result.get("isovalue"),
+            self.result.get("spacing"),
+            self.result.get("padding"),
+        )
+        if current != used:
+            self.context.show_status_message(
+                "ESP Analyzer: parameters changed; shown results are stale. "
+                "Click Calculate ESP to recompute."
+            )
+
     def calculate(self):
-        """Start background ESP calculation, or load immediately from disk cache."""
+        """Start background ESP calculation."""
         if self.wfn is None:
             return
         self._cancel_worker()
         isovalue = self.isovalue_spin.value()
         spacing = self.spacing_spin.value()
         padding = self.padding_spin.value()
-
-        cached = cache.load_cached_result(self.path, isovalue, spacing, padding)
-        if cached is not None:
-            self._apply_result(cached, cached=True)
-            return
 
         self.calculate_button.setEnabled(False)
         self.export_cube_button.setEnabled(False)
@@ -578,25 +595,22 @@ class EspDialog(QDialog):
             self._progress.setLabelText(stage)
             self._progress.setValue(percent)
 
-    def _apply_result(self, result, cached=False):
+    def _apply_result(self, result):
         self.result = result
         self.export_button.setEnabled(True)
         self._sync_range_controls()
         self._populate_results()
         self._redraw()
         self.context.mark_project_modified()
-        suffix = " (cached)" if cached else ""
         self.context.show_status_message(
             f"ESP Analyzer: V_min = {result['stats']['v_min_au']:.4f} a.u., "
-            f"V_max = {result['stats']['v_max_au']:.4f} a.u.{suffix}"
+            f"V_max = {result['stats']['v_max_au']:.4f} a.u."
         )
 
     def _on_succeeded(self, result):
         if self._worker is None or self.sender() is not self._worker:
             return
-        if self.path:
-            cache.save_cached_result(self.path, result)
-        self._apply_result(result, cached=False)
+        self._apply_result(result)
 
     def _on_cube_succeeded(self, path):
         if self._worker is None or self.sender() is not self._worker:

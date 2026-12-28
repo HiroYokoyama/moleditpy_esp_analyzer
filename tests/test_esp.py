@@ -16,7 +16,7 @@ from esp_analyzer.surface import (
     find_surface_extrema,
     outside_cores,
 )
-from esp_analyzer.wavefunction import Wavefunction, read_wfn
+from esp_analyzer.wavefunction import Wavefunction, WfnError, read_wfn
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -353,77 +353,6 @@ def test_surface_statistics_and_extrema_edge_cases():
     assert build_density_surface(empty_wfn) is None
 
 
-def test_disk_cache_roundtrip_and_invalidation(tmp_path):
-    """Disk cache roundtrips mesh/values/stats/extrema and invalidates on any key change."""
-    pytest.importorskip("pyvista")
-    from esp_analyzer.cache import load_cached_result, save_cached_result
-    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
-
-    src = os.path.join(SAMPLES, "h2o_631gd.wfn")
-    wfn_copy = tmp_path / "h2o.wfn"
-    with open(src, "rb") as handle:
-        wfn_copy.write_bytes(handle.read())
-
-    wfn = read_wfn(str(wfn_copy))
-    surface = build_density_surface(wfn, isovalue=0.001, spacing=0.45, padding=4.5)
-    vals = ElectrostaticPotential(wfn).evaluate(surface.points / BOHR_TO_ANGSTROM)
-    stats = compute_surface_statistics(surface, vals)
-    extrema = find_surface_extrema(surface, vals, wfn=wfn)
-    result = {
-        "surface": surface,
-        "values_au": vals,
-        "stats": stats,
-        "extrema": extrema,
-        "isovalue": 0.001,
-        "spacing": 0.45,
-        "padding": 4.5,
-    }
-
-    cache_dir = str(tmp_path / "cache")
-    assert (
-        load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir) is None
-    )
-    saved_path = save_cached_result(str(wfn_copy), result, cache_dir=cache_dir)
-    assert saved_path is not None and os.path.isfile(saved_path)
-
-    loaded = load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir)
-    assert loaded is not None
-    np.testing.assert_allclose(loaded["surface"].points, surface.points)
-    np.testing.assert_array_equal(loaded["surface"].faces, surface.faces)
-    np.testing.assert_allclose(loaded["values_au"], vals)
-    assert loaded["stats"] == stats
-    assert isinstance(loaded["stats"]["min_point_ang"], tuple)
-    assert loaded["extrema"] == extrema
-
-    # Parameter or version change invalidates cache
-    assert (
-        load_cached_result(str(wfn_copy), 0.002, 0.45, 4.5, cache_dir=cache_dir) is None
-    )
-    assert (
-        load_cached_result(str(wfn_copy), 0.001, 0.40, 4.5, cache_dir=cache_dir) is None
-    )
-    assert (
-        load_cached_result(
-            str(wfn_copy), 0.001, 0.45, 4.5, version="9.9.9", cache_dir=cache_dir
-        )
-        is None
-    )
-
-    # Corrupting the cache file degrades gracefully to None
-    with open(saved_path, "wb") as handle:
-        handle.write(b"not-a-valid-npz")
-    assert (
-        load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir) is None
-    )
-
-    # Modifying the source .wfn file changes the SHA-256 key
-    save_cached_result(str(wfn_copy), result, cache_dir=cache_dir)
-    wfn_copy.write_bytes(wfn_copy.read_bytes() + b"\n")
-    assert (
-        load_cached_result(str(wfn_copy), 0.001, 0.45, 4.5, cache_dir=cache_dir) is None
-    )
-
-
 @pytest.mark.parametrize("kind", ["esp", "density"])
 def test_gaussian_cube_export(tmp_path, kind):
     """Gaussian .cube writer outputs valid Bohr header, 6-per-line layout, and exact values."""
@@ -486,3 +415,45 @@ def test_gaussian_cube_export(tmp_path, kind):
         )
         is False
     )
+
+
+def test_invalid_wavefunction_values_rejected():
+    """Non-positive exponents / negative occupations must not silently skew ESP."""
+    base = dict(
+        symbols=["H"], coords=[[0.0, 0.0, 0.0]], charges=[1.0], centers=[0],
+        types=[1], exponents=[0.5], coefficients=[[0.7]], occ=[1.0],
+    )
+    for change in (
+        {"exponents": [0.0]},
+        {"exponents": [-0.5]},
+        {"occ": [-1.0]},
+        {"types": [0]},
+        {"centers": [1]},
+        {"coefficients": [[float("inf")]]},
+    ):
+        with pytest.raises(WfnError):
+            Wavefunction(**{**base, **change})
+
+
+def test_empty_point_sets():
+    """Density derivatives of no points return empty arrays, not a crash."""
+    wfn = Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1])
+    empty = np.zeros((0, 3))
+    assert wfn.density(empty).shape == (0,)
+    rho, grad = wfn.gradient(empty)
+    assert rho.shape == (0,) and grad.shape == (0, 3)
+    rho, grad, hess, kinetic = wfn.derivatives(empty)
+    assert hess.shape == (0, 3, 3) and kinetic.shape == (0,)
+    rho, lap, phi = wfn.values(empty)
+    assert rho.shape == (0,) and phi.shape == (0, 1)
+
+
+def test_cube_export_rejects_singular_grid_point(tmp_path):
+    """A grid point on a nucleus gives inf ESP; no invalid cube may be written."""
+    from esp_analyzer.cube import export_gaussian_cube
+
+    wfn = Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1])
+    out = tmp_path / "singular.cube"
+    with pytest.raises(ValueError, match="non-finite"):
+        export_gaussian_cube(str(out), wfn, spacing=0.25, padding=6.0, kind="esp")
+    assert not out.exists()

@@ -14,7 +14,7 @@ pv = pytest.importorskip("pyvista")
 from PySide6.QtCore import QCoreApplication
 
 import esp_analyzer as plugin
-from esp_analyzer import cache, view
+from esp_analyzer import view
 from esp_analyzer.gui import EspDialog, export_csv, shortened
 from esp_analyzer.surface import HARTREE_TO_KCAL
 
@@ -113,8 +113,7 @@ class FakeContext:
 
 
 @pytest.fixture
-def context(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr(cache, "DEFAULT_CACHE_DIR", str(tmp_path / "esp_cache"))
+def context(qapp):
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
@@ -158,10 +157,10 @@ def test_full_esp_workflow_and_controls(context, tmp_path):
     assert window.table.rowCount() >= 2
     assert context.modified >= 1
 
-    # Second calculate with identical params loads synchronously from disk cache
-    window.calculate()
-    assert window._worker is None
-    assert context.messages[-1].endswith("(cached)")
+    # Changing a parameter marks the shown result stale
+    window.isovalue_spin.setValue(0.0020)
+    assert "stale" in context.messages[-1]
+    window.isovalue_spin.setValue(0.0010)
 
     # Switch units to kcal/mol and verify scalar bar updates
     window.units_combo.setCurrentText("kcal/mol")
