@@ -28,7 +28,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import PLUGIN_NAME, PLUGIN_VERSION, view
+from . import PLUGIN_NAME, PLUGIN_VERSION, cache, view
+from .cube import export_gaussian_cube
 from .esp import ElectrostaticPotential
 from .surface import (
     HARTREE_TO_KCAL,
@@ -175,6 +176,59 @@ class EspWorker(QThread):
         )
 
 
+class CubeExportWorker(QThread):
+    """Evaluates an ESP or electron-density 3D grid and writes a Gaussian .cube file."""
+
+    progress = Signal(str, int)
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, path, wfn, spacing, padding, kind, source_name="", parent=None):
+        super().__init__(parent)
+        self._path = path
+        self._wfn = wfn
+        self._spacing = float(spacing)
+        self._padding = float(padding)
+        self._kind = kind
+        self._source_name = source_name
+
+    def _stopped(self):
+        return self.isInterruptionRequested()
+
+    def run(self):
+        label = (
+            "Exporting ESP cube..."
+            if self._kind == "esp"
+            else "Exporting electron-density cube..."
+        )
+        try:
+            self.progress.emit(label, 0)
+            workers = max(1, min(4, (os.cpu_count() or 2) - 1))
+            ok = export_gaussian_cube(
+                self._path,
+                self._wfn,
+                spacing=self._spacing,
+                padding=self._padding,
+                kind=self._kind,
+                source_name=self._source_name,
+                progress=lambda frac: (
+                    self.progress.emit(label, int(100 * frac)) or not self._stopped()
+                ),
+                stop=self._stopped,
+                workers=workers,
+            )
+            if not ok or self._stopped():
+                return
+        except InterruptedError:
+            return
+        except Exception as exc:  # noqa: BLE001 - worker thread must report errors
+            _LOG.exception("ESP Analyzer: cube export failed")
+            self.failed.emit(str(exc))
+            return
+
+        self.succeeded.emit(self._path)
+
+
 def export_csv(path, stats, extrema, source_name=""):
     """Write surface statistics and extrema to *path* as CSV."""
     with open(path, "w", newline="", encoding="utf-8") as handle:
@@ -240,6 +294,7 @@ class EspDialog(QDialog):
         self._worker = None
         self._progress = None
         self._updating_range = False
+        self._last_scale = 1.0
 
         self.setWindowTitle(f"{PLUGIN_NAME} (v{PLUGIN_VERSION})")
         self.setAcceptDrops(True)
@@ -260,10 +315,14 @@ class EspDialog(QDialog):
         self.export_button = QPushButton("Export CSV...")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_results)
+        self.export_cube_button = QPushButton("Export Cube...")
+        self.export_cube_button.setEnabled(False)
+        self.export_cube_button.clicked.connect(self.export_cube)
         self.file_label = QLabel("No wavefunction file loaded.")
         top.addWidget(self.open_button)
         top.addWidget(self.calculate_button)
         top.addWidget(self.export_button)
+        top.addWidget(self.export_cube_button)
         top.addWidget(self.file_label, 1)
         layout.addLayout(top)
 
@@ -333,7 +392,7 @@ class EspDialog(QDialog):
         vis_row2.addWidget(QLabel("Min:"))
         self.min_spin = QDoubleSpinBox()
         self.min_spin.setDecimals(4)
-        self.min_spin.setRange(-1000.0, 1000.0)
+        self.min_spin.setRange(-10000.0, 10000.0)
         self.min_spin.setSingleStep(0.01)
         self.min_spin.setEnabled(False)
         self.min_spin.valueChanged.connect(self._redraw)
@@ -342,7 +401,7 @@ class EspDialog(QDialog):
         vis_row2.addWidget(QLabel("Max:"))
         self.max_spin = QDoubleSpinBox()
         self.max_spin.setDecimals(4)
-        self.max_spin.setRange(-1000.0, 1000.0)
+        self.max_spin.setRange(-10000.0, 10000.0)
         self.max_spin.setSingleStep(0.01)
         self.max_spin.setEnabled(False)
         self.max_spin.valueChanged.connect(self._redraw)
@@ -419,6 +478,7 @@ class EspDialog(QDialog):
         self.result = None
         self.export_button.setEnabled(False)
         self.calculate_button.setEnabled(True)
+        self.export_cube_button.setEnabled(True)
         self.table.setRowCount(0)
         self.summary_label.setText(
             f"Loaded {len(wfn.symbols)} atoms, {len(wfn.occupations)} orbitals, "
@@ -443,66 +503,119 @@ class EspDialog(QDialog):
             self.opening = False
 
     def calculate(self):
-        """Start background ESP calculation."""
+        """Start background ESP calculation, or load immediately from disk cache."""
         if self.wfn is None:
             return
         self._cancel_worker()
-        self.calculate_button.setEnabled(False)
-        self._worker = EspWorker(
-            self.wfn,
-            self.isovalue_spin.value(),
-            self.spacing_spin.value(),
-            self.padding_spin.value(),
-            self,
-        )
-        self._worker.progress.connect(self._on_progress)
-        self._worker.succeeded.connect(self._on_succeeded)
-        self._worker.failed.connect(self._on_failed)
-        self._worker.finished.connect(self._on_worker_finished)
+        isovalue = self.isovalue_spin.value()
+        spacing = self.spacing_spin.value()
+        padding = self.padding_spin.value()
 
-        self._progress = QProgressDialog(
-            "Calculating electrostatic potential...", "Cancel", 0, 100, self
-        )
-        self._progress.setWindowTitle(PLUGIN_NAME)
-        self._progress.setWindowModality(Qt.WindowModality.WindowModal)
-        self._progress.setMinimumDuration(300)
-        self._progress.canceled.connect(self._cancel_worker)
-        self._worker.start()
+        cached = cache.load_cached_result(self.path, isovalue, spacing, padding)
+        if cached is not None:
+            self._apply_result(cached, cached=True)
+            return
+
+        self.calculate_button.setEnabled(False)
+        self.export_cube_button.setEnabled(False)
+        worker = EspWorker(self.wfn, isovalue, spacing, padding, self)
+        self._worker = worker
+        worker.progress.connect(self._on_progress)
+        worker.succeeded.connect(self._on_succeeded)
+        worker.failed.connect(self._on_failed)
+        worker.finished.connect(self._on_worker_finished)
+
+        self._show_progress("Calculating electrostatic potential...")
+        worker.start()
+
+    def _show_progress(self, label):
+        self._close_progress()
+        progress = QProgressDialog(label, "Cancel", 0, 100, self)
+        progress.setWindowTitle(PLUGIN_NAME)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(300)
+        progress.canceled.connect(self._cancel_worker)
+        self._progress = progress
+
+    def _close_progress(self):
+        progress = self._progress
+        self._progress = None
+        if progress is not None:
+            progress.blockSignals(True)
+            progress.reset()
+            progress.close()
 
     def _cancel_worker(self):
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.requestInterruption()
-            self._worker.wait()
+        worker = self._worker
         self._worker = None
-        if self._progress is not None:
-            self._progress.close()
-            self._progress = None
+        if worker is not None:
+            succeeded_slot = (
+                self._on_cube_succeeded
+                if isinstance(worker, CubeExportWorker)
+                else self._on_succeeded
+            )
+            for signal, slot in (
+                (worker.progress, self._on_progress),
+                (worker.succeeded, succeeded_slot),
+                (worker.failed, self._on_failed),
+                (worker.finished, self._on_worker_finished),
+            ):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.wait()
+        self._close_progress()
+        self.calculate_button.setEnabled(self.wfn is not None)
+        self.export_cube_button.setEnabled(self.wfn is not None)
 
     def _on_progress(self, stage, percent):
+        if self._worker is None or self.sender() is not self._worker:
+            return
         if self._progress is not None:
             self._progress.setLabelText(stage)
             self._progress.setValue(percent)
 
-    def _on_succeeded(self, result):
+    def _apply_result(self, result, cached=False):
         self.result = result
         self.export_button.setEnabled(True)
         self._sync_range_controls()
         self._populate_results()
         self._redraw()
         self.context.mark_project_modified()
+        suffix = " (cached)" if cached else ""
         self.context.show_status_message(
             f"ESP Analyzer: V_min = {result['stats']['v_min_au']:.4f} a.u., "
-            f"V_max = {result['stats']['v_max_au']:.4f} a.u."
+            f"V_max = {result['stats']['v_max_au']:.4f} a.u.{suffix}"
         )
 
+    def _on_succeeded(self, result):
+        if self._worker is None or self.sender() is not self._worker:
+            return
+        if self.path:
+            cache.save_cached_result(self.path, result)
+        self._apply_result(result, cached=False)
+
+    def _on_cube_succeeded(self, path):
+        if self._worker is None or self.sender() is not self._worker:
+            return
+        self.context.show_status_message(f"Wrote {path}")
+
     def _on_failed(self, message):
+        if self._worker is None or self.sender() is not self._worker:
+            return
         QMessageBox.warning(self, PLUGIN_NAME, message)
 
     def _on_worker_finished(self):
-        if self._progress is not None:
-            self._progress.close()
-            self._progress = None
+        worker = self._worker
+        if worker is None or self.sender() is not worker:
+            return
+        self._worker = None
+        self._close_progress()
         self.calculate_button.setEnabled(self.wfn is not None)
+        self.export_cube_button.setEnabled(self.wfn is not None)
 
     def _use_kcal(self):
         return self.units_combo.currentText() == "kcal/mol"
@@ -512,14 +625,23 @@ class EspDialog(QDialog):
 
     def _on_units_changed(self):
         use_kcal = self._use_kcal()
+        new_scale = self._scale()
+        factor = new_scale / self._last_scale
+        self._last_scale = new_scale
         decimals = 2 if use_kcal else 4
         step = 1.0 if use_kcal else 0.01
+        old_min = self.min_spin.value()
+        old_max = self.max_spin.value()
+        manual = self.range_combo.currentText() == "Manual"
         self._updating_range = True
         try:
             self.min_spin.setDecimals(decimals)
             self.max_spin.setDecimals(decimals)
             self.min_spin.setSingleStep(step)
             self.max_spin.setSingleStep(step)
+            if manual:
+                self.min_spin.setValue(old_min * factor)
+                self.max_spin.setValue(old_max * factor)
         finally:
             self._updating_range = False
         self._sync_range_controls()
@@ -546,8 +668,9 @@ class EspDialog(QDialog):
         else:
             return
         if low == high:
-            low -= 1e-4
-            high += 1e-4
+            eps = 0.01 if self._use_kcal() else 1e-4
+            low -= eps
+            high += eps
         self._updating_range = True
         try:
             self.min_spin.setValue(low)
@@ -591,7 +714,8 @@ class EspDialog(QDialog):
             values = self.result["values_au"] * self._scale()
             low, high = self.min_spin.value(), self.max_spin.value()
             if low >= high:
-                high = low + 1e-4
+                eps = 0.01 if self._use_kcal() else 1e-4
+                high = low + eps
             bar_title = view.BAR_TITLE_KCAL if self._use_kcal() else view.BAR_TITLE_AU
             fmt = "%.1f" if self._use_kcal() else "%.3f"
             view.draw_esp_surface(
@@ -638,6 +762,51 @@ class EspDialog(QDialog):
             return
         self.context.show_status_message(f"Wrote {path}")
 
+    def export_cube(self):
+        """Export the ESP or electron-density 3D grid as a Gaussian .cube file."""
+        if self.wfn is None:
+            return
+        default_dir = os.path.dirname(self.path) if self.path else ""
+        stem = (
+            os.path.splitext(os.path.basename(self.path))[0]
+            if self.path
+            else "molecule"
+        )
+        esp_filter = "ESP Cube (*.cube)"
+        rho_filter = "Electron Density Cube (*.cube)"
+        path, selected = QFileDialog.getSaveFileName(
+            self,
+            "Export Gaussian Cube",
+            os.path.join(default_dir, f"{stem}_esp.cube"),
+            f"{esp_filter};;{rho_filter}",
+        )
+        if not path:
+            return
+        kind = "density" if selected == rho_filter else "esp"
+        self._cancel_worker()
+        self.calculate_button.setEnabled(False)
+        self.export_cube_button.setEnabled(False)
+        worker = CubeExportWorker(
+            path,
+            self.wfn,
+            self.spacing_spin.value(),
+            self.padding_spin.value(),
+            kind=kind,
+            source_name=os.path.basename(self.path),
+            parent=self,
+        )
+        self._worker = worker
+        worker.progress.connect(self._on_progress)
+        worker.succeeded.connect(self._on_cube_succeeded)
+        worker.failed.connect(self._on_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._show_progress(
+            "Exporting ESP cube..."
+            if kind == "esp"
+            else "Exporting electron-density cube..."
+        )
+        worker.start()
+
     def state_for_project(self):
         """Serializable state for MoleditPy project files."""
         if not self.path:
@@ -654,19 +823,28 @@ class EspDialog(QDialog):
 
     def restore(self, path, state):
         """Restore saved project settings and load *path*."""
+        self._cancel_worker()
+        self.result = None
         if isinstance(state, dict):
-            if "isovalue" in state:
-                self.isovalue_spin.setValue(float(state["isovalue"]))
-            if "spacing" in state:
-                self.spacing_spin.setValue(float(state["spacing"]))
-            if "padding" in state:
-                self.padding_spin.setValue(float(state["padding"]))
-            if state.get("units") in ("a.u.", "kcal/mol"):
-                self.units_combo.setCurrentText(state["units"])
-            if state.get("cmap") in view.COLORMAPS:
-                self.cmap_combo.setCurrentText(state["cmap"])
-            if "opacity" in state:
-                self.opacity_spin.setValue(float(state["opacity"]))
+            self._updating_range = True
+            try:
+                for key, spin in (
+                    ("isovalue", self.isovalue_spin),
+                    ("spacing", self.spacing_spin),
+                    ("padding", self.padding_spin),
+                    ("opacity", self.opacity_spin),
+                ):
+                    if key in state:
+                        try:
+                            spin.setValue(float(state[key]))
+                        except (TypeError, ValueError):
+                            pass
+                if state.get("units") in ("a.u.", "kcal/mol"):
+                    self.units_combo.setCurrentText(state["units"])
+                if state.get("cmap") in view.COLORMAPS:
+                    self.cmap_combo.setCurrentText(state["cmap"])
+            finally:
+                self._updating_range = False
         self.load_file(path, load_molecule=False)
 
     def closeEvent(self, event):
