@@ -263,3 +263,27 @@ def test_outside_cores_helper():
     assert keep[: len(outer)].all()
     assert not keep[len(outer) :].any()
     assert HARTREE_TO_KCAL == pytest.approx(627.509474, rel=1e-6)
+
+
+def test_benzene_and_water_surface_extrema_no_ripples():
+    """Radius-based extrema detection gives 6 Max / 2 Min for benzene and 2 Max / 1 Min for H2O."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.surface import build_density_surface, find_surface_extrema
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    benzene = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    surf_b = build_density_surface(benzene, isovalue=0.001, spacing=0.25)
+    vals_b = ElectrostaticPotential(benzene).evaluate(surf_b.points / BOHR_TO_ANGSTROM)
+    ext_b = find_surface_extrema(surf_b, vals_b, wfn=benzene)
+    max_b = [e for e in ext_b if e["kind"] == "Max"]
+    min_b = [e for e in ext_b if e["kind"] == "Min"]
+    assert len(max_b) == 6 and all(e["value_au"] > 0.02 for e in max_b)
+    assert len(min_b) == 2 and all(e["value_au"] < -0.03 for e in min_b)
+
+    h2o = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    surf_w = build_density_surface(h2o, isovalue=0.001, spacing=0.25)
+    vals_w = ElectrostaticPotential(h2o).evaluate(surf_w.points / BOHR_TO_ANGSTROM)
+    ext_w = find_surface_extrema(surf_w, vals_w, wfn=h2o)
+    max_w = [e for e in ext_w if e["kind"] == "Max"]
+    min_w = [e for e in ext_w if e["kind"] == "Min"]
+    assert len(max_w) == 2 and len(min_w) == 1
