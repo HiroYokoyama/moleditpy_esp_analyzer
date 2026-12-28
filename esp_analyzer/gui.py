@@ -1,0 +1,675 @@
+"""The ESP Analyzer window, background worker, and 3D overlay controller."""
+
+from __future__ import annotations
+
+import csv
+import logging
+import os
+
+import numpy as np
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QProgressDialog,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+)
+
+from . import PLUGIN_NAME, PLUGIN_VERSION, view
+from .esp import ElectrostaticPotential
+from .surface import (
+    HARTREE_TO_KCAL,
+    build_density_surface,
+    compute_surface_statistics,
+    find_surface_extrema,
+)
+from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
+
+_LOG = logging.getLogger(__name__)
+
+
+def dropped_file(event):
+    """The first wavefunction file of a drag, or None."""
+    for url in event.mimeData().urls():
+        path = url.toLocalFile()
+        if path.lower().endswith((".wfn", ".wfx")) and os.path.isfile(path):
+            return path
+    return None
+
+
+def discard(window):
+    """Delete a closed window, unless a modal dialog is still active."""
+    if QApplication.activeModalWidget() is None:
+        window.deleteLater()
+
+
+def shortened(name, length=50):
+    """Shorten a long file name from the middle so it does not widen the window."""
+    if len(name) <= length:
+        return name
+    return f"{name[: length // 2]}…{name[-(length // 2 - 1) :]}"
+
+
+def build_molecule(wfn):
+    """Build an RDKit molecule with the geometry of *wfn*, connected by distance."""
+    from rdkit import Chem
+    from rdkit.Chem import rdDetermineBonds
+    from rdkit.Geometry import Point3D
+
+    mol = Chem.RWMol()
+    conformer = Chem.Conformer(len(wfn.symbols))
+    table = Chem.GetPeriodicTable()
+    for index, (symbol, xyz) in enumerate(
+        zip(wfn.symbols, wfn.coords * BOHR_TO_ANGSTROM)
+    ):
+        try:
+            number = table.GetAtomicNumber(symbol)
+        except RuntimeError:
+            number = 0
+        atom = Chem.Atom(number)
+        atom.SetNoImplicit(True)
+        mol.AddAtom(atom)
+        conformer.SetAtomPosition(index, Point3D(*map(float, xyz)))
+    mol.AddConformer(conformer)
+    if all(atom.GetAtomicNum() for atom in mol.GetAtoms()):
+        rdDetermineBonds.DetermineConnectivity(mol)
+    result = mol.GetMol()
+    result.UpdatePropertyCache(strict=False)
+    Chem.FastFindRings(result)
+    return result
+
+
+class EspWorker(QThread):
+    """Computes density isosurface, exact ESP, statistics, and extrema off-thread."""
+
+    progress = Signal(str, int)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, wfn, isovalue, spacing, padding, parent=None):
+        super().__init__(parent)
+        self._wfn = wfn
+        self._isovalue = float(isovalue)
+        self._spacing = float(spacing)
+        self._padding = float(padding)
+
+    def _stopped(self):
+        return self.isInterruptionRequested()
+
+    def run(self):
+        try:
+            self.progress.emit("Building electron-density isosurface...", 0)
+            surface = build_density_surface(
+                self._wfn,
+                isovalue=self._isovalue,
+                spacing=self._spacing,
+                padding=self._padding,
+                progress=lambda frac: (
+                    self.progress.emit(
+                        "Building electron-density isosurface...", int(100 * frac)
+                    )
+                    or not self._stopped()
+                ),
+                stop=self._stopped,
+            )
+            if self._stopped():
+                return
+            if surface is None or surface.n_points == 0:
+                self.failed.emit(
+                    f"No electron-density isosurface was found at rho = {self._isovalue:g} a.u."
+                )
+                return
+
+            self.progress.emit("Expanding wavefunction density...", 0)
+            potential = ElectrostaticPotential(self._wfn, stop=self._stopped)
+            if self._stopped():
+                return
+
+            points_bohr = np.asarray(surface.points, dtype=float) / BOHR_TO_ANGSTROM
+            workers = max(1, min(4, (os.cpu_count() or 2) - 1))
+            values_au = potential.evaluate(
+                points_bohr,
+                progress=lambda frac: (
+                    self.progress.emit(
+                        "Evaluating electrostatic potential...", int(100 * frac)
+                    )
+                    or not self._stopped()
+                ),
+                workers=workers,
+            )
+            if values_au is None or self._stopped():
+                return
+
+            stats = compute_surface_statistics(surface, values_au)
+            extrema = find_surface_extrema(surface, values_au, wfn=self._wfn)
+        except InterruptedError:
+            return
+        except Exception as exc:  # noqa: BLE001 - worker thread must report errors
+            _LOG.exception("ESP Analyzer: calculation failed")
+            self.failed.emit(str(exc))
+            return
+
+        self.succeeded.emit(
+            {
+                "surface": surface,
+                "values_au": values_au,
+                "stats": stats,
+                "extrema": extrema,
+                "isovalue": self._isovalue,
+                "spacing": self._spacing,
+                "padding": self._padding,
+            }
+        )
+
+
+def export_csv(path, stats, extrema, source_name=""):
+    """Write surface statistics and extrema to *path* as CSV."""
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["# ESP Analyzer Summary"])
+        if source_name:
+            writer.writerow(["File", source_name])
+        writer.writerow(["Metric", "Value", "Units"])
+        writer.writerow(["Surface Area", f"{stats['area_ang2']:.4f}", "Angstrom^2"])
+        writer.writerow(
+            ["Positive Area", f"{stats['pos_area_ang2']:.4f}", "Angstrom^2"]
+        )
+        writer.writerow(
+            ["Negative Area", f"{stats['neg_area_ang2']:.4f}", "Angstrom^2"]
+        )
+        writer.writerow(["V_min", f"{stats['v_min_au']:.6f}", "a.u."])
+        writer.writerow(["V_max", f"{stats['v_max_au']:.6f}", "a.u."])
+        writer.writerow(["V_min", f"{stats['v_min_kcal']:.3f}", "kcal/mol"])
+        writer.writerow(["V_max", f"{stats['v_max_kcal']:.3f}", "kcal/mol"])
+        writer.writerow(["V_mean", f"{stats['v_mean_au']:.6f}", "a.u."])
+        writer.writerow(["V_pos_mean", f"{stats['v_pos_mean_au']:.6f}", "a.u."])
+        writer.writerow(["V_neg_mean", f"{stats['v_neg_mean_au']:.6f}", "a.u."])
+        writer.writerow(["sigma_tot^2", f"{stats['sigma_tot_sq_au2']:.6e}", "a.u.^2"])
+        writer.writerow(["nu (balance)", f"{stats['nu']:.4f}", ""])
+        writer.writerow(["Pi", f"{stats['pi_au']:.6f}", "a.u."])
+        writer.writerow([])
+        writer.writerow(["# Surface Extrema"])
+        writer.writerow(
+            [
+                "Type",
+                "V (a.u.)",
+                "V (kcal/mol)",
+                "X (Angstrom)",
+                "Y (Angstrom)",
+                "Z (Angstrom)",
+                "Nearest Atom",
+            ]
+        )
+        for item in extrema:
+            writer.writerow(
+                [
+                    item["kind"],
+                    f"{item['value_au']:.6f}",
+                    f"{item['value_kcal']:.3f}",
+                    f"{item['x_ang']:.4f}",
+                    f"{item['y_ang']:.4f}",
+                    f"{item['z_ang']:.4f}",
+                    item["nearest_atom"],
+                ]
+            )
+
+
+class EspDialog(QDialog):
+    """Loads a .wfn/.wfx file, computes ESP on an isosurface, and renders it."""
+
+    def __init__(self, context, parent=None):
+        super().__init__(parent)
+        self.context = context
+        self.wfn = None
+        self.path = ""
+        self.result = None
+        self.opening = False
+        self._worker = None
+        self._progress = None
+        self._updating_range = False
+
+        self.setWindowTitle(f"{PLUGIN_NAME} (v{PLUGIN_VERSION})")
+        self.setAcceptDrops(True)
+        self.resize(780, 520)
+
+        layout = QVBoxLayout(self)
+
+        # Top file bar
+        top = QHBoxLayout()
+        self.open_button = QPushButton("Open WFN/WFX File...")
+        self.open_button.setToolTip(
+            "Or drag and drop a .wfn/.wfx file onto this window"
+        )
+        self.open_button.clicked.connect(self.choose_file)
+        self.calculate_button = QPushButton("Calculate ESP")
+        self.calculate_button.setEnabled(False)
+        self.calculate_button.clicked.connect(self.calculate)
+        self.export_button = QPushButton("Export CSV...")
+        self.export_button.setEnabled(False)
+        self.export_button.clicked.connect(self.export_results)
+        self.file_label = QLabel("No wavefunction file loaded.")
+        top.addWidget(self.open_button)
+        top.addWidget(self.calculate_button)
+        top.addWidget(self.export_button)
+        top.addWidget(self.file_label, 1)
+        layout.addLayout(top)
+
+        # Calculation parameters
+        calc_group = QGroupBox("Isosurface Parameters")
+        calc_row = QHBoxLayout(calc_group)
+        calc_row.addWidget(QLabel("Isovalue (a.u.):"))
+        self.isovalue_spin = QDoubleSpinBox()
+        self.isovalue_spin.setDecimals(4)
+        self.isovalue_spin.setRange(0.0001, 0.1)
+        self.isovalue_spin.setSingleStep(0.0005)
+        self.isovalue_spin.setValue(0.0010)
+        calc_row.addWidget(self.isovalue_spin)
+
+        calc_row.addWidget(QLabel("Grid spacing (Bohr):"))
+        self.spacing_spin = QDoubleSpinBox()
+        self.spacing_spin.setDecimals(2)
+        self.spacing_spin.setRange(0.08, 1.00)
+        self.spacing_spin.setSingleStep(0.05)
+        self.spacing_spin.setValue(0.25)
+        calc_row.addWidget(self.spacing_spin)
+
+        calc_row.addWidget(QLabel("Padding (Bohr):"))
+        self.padding_spin = QDoubleSpinBox()
+        self.padding_spin.setDecimals(1)
+        self.padding_spin.setRange(2.0, 12.0)
+        self.padding_spin.setSingleStep(1.0)
+        self.padding_spin.setValue(6.0)
+        calc_row.addWidget(self.padding_spin)
+        calc_row.addStretch(1)
+        layout.addWidget(calc_group)
+
+        # Display controls
+        vis_group = QGroupBox("3D Display")
+        vis_layout = QVBoxLayout(vis_group)
+        vis_row1 = QHBoxLayout()
+        self.show_surface_check = QCheckBox("Show ESP surface")
+        self.show_surface_check.setChecked(True)
+        self.show_surface_check.toggled.connect(self._redraw)
+        self.show_extrema_check = QCheckBox("Show extrema markers")
+        self.show_extrema_check.setChecked(True)
+        self.show_extrema_check.toggled.connect(self._redraw)
+
+        vis_row1.addWidget(self.show_surface_check)
+        vis_row1.addWidget(self.show_extrema_check)
+        vis_row1.addWidget(QLabel("Units:"))
+        self.units_combo = QComboBox()
+        self.units_combo.addItems(["a.u.", "kcal/mol"])
+        self.units_combo.currentIndexChanged.connect(self._on_units_changed)
+        vis_row1.addWidget(self.units_combo)
+
+        vis_row1.addWidget(QLabel("Colormap:"))
+        self.cmap_combo = QComboBox()
+        self.cmap_combo.addItems(view.COLORMAPS)
+        self.cmap_combo.currentIndexChanged.connect(self._redraw)
+        vis_row1.addWidget(self.cmap_combo)
+        vis_row1.addStretch(1)
+        vis_layout.addLayout(vis_row1)
+
+        vis_row2 = QHBoxLayout()
+        vis_row2.addWidget(QLabel("Range:"))
+        self.range_combo = QComboBox()
+        self.range_combo.addItems(["Symmetric", "Min-Max", "Manual"])
+        self.range_combo.currentIndexChanged.connect(self._on_range_mode_changed)
+        vis_row2.addWidget(self.range_combo)
+
+        vis_row2.addWidget(QLabel("Min:"))
+        self.min_spin = QDoubleSpinBox()
+        self.min_spin.setDecimals(4)
+        self.min_spin.setRange(-1000.0, 1000.0)
+        self.min_spin.setSingleStep(0.01)
+        self.min_spin.setEnabled(False)
+        self.min_spin.valueChanged.connect(self._redraw)
+        vis_row2.addWidget(self.min_spin)
+
+        vis_row2.addWidget(QLabel("Max:"))
+        self.max_spin = QDoubleSpinBox()
+        self.max_spin.setDecimals(4)
+        self.max_spin.setRange(-1000.0, 1000.0)
+        self.max_spin.setSingleStep(0.01)
+        self.max_spin.setEnabled(False)
+        self.max_spin.valueChanged.connect(self._redraw)
+        vis_row2.addWidget(self.max_spin)
+
+        vis_row2.addWidget(QLabel("Opacity:"))
+        self.opacity_spin = QDoubleSpinBox()
+        self.opacity_spin.setDecimals(2)
+        self.opacity_spin.setRange(0.05, 1.00)
+        self.opacity_spin.setSingleStep(0.05)
+        self.opacity_spin.setValue(0.85)
+        self.opacity_spin.valueChanged.connect(self._redraw)
+        vis_row2.addWidget(self.opacity_spin)
+        vis_row2.addStretch(1)
+        vis_layout.addLayout(vis_row2)
+        layout.addWidget(vis_group)
+
+        # Summary stats
+        self.summary_label = QLabel("Surface statistics will appear after calculation.")
+        self.summary_label.setWordWrap(True)
+        layout.addWidget(self.summary_label)
+
+        # Extrema table
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            [
+                "Type",
+                "V (a.u.)",
+                "V (kcal/mol)",
+                "X (Å)",
+                "Y (Å)",
+                "Z (Å)",
+                "Nearest Atom",
+            ]
+        )
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+        layout.addWidget(self.table, 1)
+
+    def dragEnterEvent(self, event):
+        if dropped_file(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        path = dropped_file(event)
+        if path:
+            self.load_file(path)
+
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Wavefunction File",
+            os.path.dirname(self.path) if self.path else "",
+            "Wavefunction files (*.wfn *.wfx);;All files (*)",
+        )
+        if path:
+            self.load_file(path)
+
+    def load_file(self, path, load_molecule=True):
+        """Read a .wfn/.wfx file and display its molecule in MoleditPy."""
+        try:
+            wfn = read_wfn(path)
+        except (OSError, WfnError) as exc:
+            QMessageBox.warning(self, PLUGIN_NAME, str(exc))
+            return False
+
+        self._cancel_worker()
+        view.clear_all(self.context.plotter)
+        self.wfn = wfn
+        self.path = path
+        self.result = None
+        self.export_button.setEnabled(False)
+        self.calculate_button.setEnabled(True)
+        self.table.setRowCount(0)
+        self.summary_label.setText(
+            f"Loaded {len(wfn.symbols)} atoms, {len(wfn.occupations)} orbitals, "
+            f"{len(wfn.exponents)} primitives ({wfn.all_electrons:.2f} e). "
+            "Click Calculate ESP to compute the isosurface."
+        )
+        self.file_label.setText(shortened(os.path.basename(path)))
+
+        if load_molecule:
+            self._show_molecule(wfn)
+        return True
+
+    def _show_molecule(self, wfn):
+        self.opening = True
+        try:
+            mol = build_molecule(wfn)
+            self.context.current_molecule = mol
+            self.context.draw_molecule_3d(mol)
+            self.context.enter_3d_viewer_mode()
+            self.context.reset_3d_camera()
+        finally:
+            self.opening = False
+
+    def calculate(self):
+        """Start background ESP calculation."""
+        if self.wfn is None:
+            return
+        self._cancel_worker()
+        self.calculate_button.setEnabled(False)
+        self._worker = EspWorker(
+            self.wfn,
+            self.isovalue_spin.value(),
+            self.spacing_spin.value(),
+            self.padding_spin.value(),
+            self,
+        )
+        self._worker.progress.connect(self._on_progress)
+        self._worker.succeeded.connect(self._on_succeeded)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.finished.connect(self._on_worker_finished)
+
+        self._progress = QProgressDialog(
+            "Calculating electrostatic potential...", "Cancel", 0, 100, self
+        )
+        self._progress.setWindowTitle(PLUGIN_NAME)
+        self._progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self._progress.setMinimumDuration(300)
+        self._progress.canceled.connect(self._cancel_worker)
+        self._worker.start()
+
+    def _cancel_worker(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.requestInterruption()
+            self._worker.wait()
+        self._worker = None
+        if self._progress is not None:
+            self._progress.close()
+            self._progress = None
+
+    def _on_progress(self, stage, percent):
+        if self._progress is not None:
+            self._progress.setLabelText(stage)
+            self._progress.setValue(percent)
+
+    def _on_succeeded(self, result):
+        self.result = result
+        self.export_button.setEnabled(True)
+        self._sync_range_controls()
+        self._populate_results()
+        self._redraw()
+        self.context.mark_project_modified()
+        self.context.show_status_message(
+            f"ESP Analyzer: V_min = {result['stats']['v_min_au']:.4f} a.u., "
+            f"V_max = {result['stats']['v_max_au']:.4f} a.u."
+        )
+
+    def _on_failed(self, message):
+        QMessageBox.warning(self, PLUGIN_NAME, message)
+
+    def _on_worker_finished(self):
+        if self._progress is not None:
+            self._progress.close()
+            self._progress = None
+        self.calculate_button.setEnabled(self.wfn is not None)
+
+    def _use_kcal(self):
+        return self.units_combo.currentText() == "kcal/mol"
+
+    def _scale(self):
+        return HARTREE_TO_KCAL if self._use_kcal() else 1.0
+
+    def _on_units_changed(self):
+        use_kcal = self._use_kcal()
+        decimals = 2 if use_kcal else 4
+        step = 1.0 if use_kcal else 0.01
+        self._updating_range = True
+        try:
+            self.min_spin.setDecimals(decimals)
+            self.max_spin.setDecimals(decimals)
+            self.min_spin.setSingleStep(step)
+            self.max_spin.setSingleStep(step)
+        finally:
+            self._updating_range = False
+        self._sync_range_controls()
+        self._redraw()
+
+    def _on_range_mode_changed(self):
+        manual = self.range_combo.currentText() == "Manual"
+        self.min_spin.setEnabled(manual)
+        self.max_spin.setEnabled(manual)
+        if not manual:
+            self._sync_range_controls()
+        self._redraw()
+
+    def _sync_range_controls(self):
+        if self.result is None:
+            return
+        values = self.result["values_au"] * self._scale()
+        mode = self.range_combo.currentText()
+        if mode == "Symmetric":
+            bound = float(np.max(np.abs(values)))
+            low, high = -bound, bound
+        elif mode == "Min-Max":
+            low, high = float(values.min()), float(values.max())
+        else:
+            return
+        if low == high:
+            low -= 1e-4
+            high += 1e-4
+        self._updating_range = True
+        try:
+            self.min_spin.setValue(low)
+            self.max_spin.setValue(high)
+        finally:
+            self._updating_range = False
+
+    def _populate_results(self):
+        if self.result is None:
+            return
+        stats = self.result["stats"]
+        extrema = self.result["extrema"]
+        self.summary_label.setText(
+            f"Area: {stats['area_ang2']:.2f} Å² "
+            f"(+{stats['pos_area_ang2']:.2f} / -{stats['neg_area_ang2']:.2f})  |  "
+            f"V_min: {stats['v_min_au']:.4f} a.u. ({stats['v_min_kcal']:.2f} kcal/mol)  |  "
+            f"V_max: {stats['v_max_au']:.4f} a.u. ({stats['v_max_kcal']:.2f} kcal/mol)\n"
+            f"V_mean: {stats['v_mean_au']:.4f} a.u.  |  "
+            f"σ²_tot: {stats['sigma_tot_sq_au2']:.3e} a.u.²  |  "
+            f"ν: {stats['nu']:.4f}  |  Π: {stats['pi_au']:.4f} a.u."
+        )
+        self.table.setRowCount(len(extrema))
+        for row, item in enumerate(extrema):
+            cells = [
+                item["kind"],
+                f"{item['value_au']:.5f}",
+                f"{item['value_kcal']:.2f}",
+                f"{item['x_ang']:.3f}",
+                f"{item['y_ang']:.3f}",
+                f"{item['z_ang']:.3f}",
+                item["nearest_atom"],
+            ]
+            for col, text in enumerate(cells):
+                self.table.setItem(row, col, QTableWidgetItem(text))
+
+    def _redraw(self):
+        if self._updating_range or self.result is None or self.context.plotter is None:
+            return
+        plotter = self.context.plotter
+        if self.show_surface_check.isChecked():
+            values = self.result["values_au"] * self._scale()
+            low, high = self.min_spin.value(), self.max_spin.value()
+            if low >= high:
+                high = low + 1e-4
+            bar_title = view.BAR_TITLE_KCAL if self._use_kcal() else view.BAR_TITLE_AU
+            fmt = "%.1f" if self._use_kcal() else "%.3f"
+            view.draw_esp_surface(
+                plotter,
+                self.result["surface"],
+                values,
+                limits=(low, high),
+                cmap=self.cmap_combo.currentText(),
+                opacity=self.opacity_spin.value(),
+                bar_title=bar_title,
+                fmt=fmt,
+            )
+        else:
+            view.clear_esp_surface(plotter)
+            plotter.render()
+
+        if self.show_extrema_check.isChecked():
+            view.draw_extrema_markers(plotter, self.result["extrema"])
+        else:
+            view.clear_extrema_markers(plotter)
+            plotter.render()
+
+    def export_results(self):
+        if self.result is None:
+            return
+        default_dir = os.path.dirname(self.path) if self.path else ""
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export ESP Results",
+            os.path.join(default_dir, "esp_results.csv"),
+            "CSV files (*.csv);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            export_csv(
+                path,
+                self.result["stats"],
+                self.result["extrema"],
+                os.path.basename(self.path),
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, PLUGIN_NAME, str(exc))
+            return
+        self.context.show_status_message(f"Wrote {path}")
+
+    def state_for_project(self):
+        """Serializable state for MoleditPy project files."""
+        if not self.path:
+            return {}
+        return {
+            "wfn": self.path,
+            "isovalue": self.isovalue_spin.value(),
+            "spacing": self.spacing_spin.value(),
+            "padding": self.padding_spin.value(),
+            "units": self.units_combo.currentText(),
+            "cmap": self.cmap_combo.currentText(),
+            "opacity": self.opacity_spin.value(),
+        }
+
+    def restore(self, path, state):
+        """Restore saved project settings and load *path*."""
+        if isinstance(state, dict):
+            if "isovalue" in state:
+                self.isovalue_spin.setValue(float(state["isovalue"]))
+            if "spacing" in state:
+                self.spacing_spin.setValue(float(state["spacing"]))
+            if "padding" in state:
+                self.padding_spin.setValue(float(state["padding"]))
+            if state.get("units") in ("a.u.", "kcal/mol"):
+                self.units_combo.setCurrentText(state["units"])
+            if state.get("cmap") in view.COLORMAPS:
+                self.cmap_combo.setCurrentText(state["cmap"])
+            if "opacity" in state:
+                self.opacity_spin.setValue(float(state["opacity"]))
+        self.load_file(path, load_molecule=False)
+
+    def closeEvent(self, event):
+        self._cancel_worker()
+        view.clear_all(self.context.plotter)
+        super().closeEvent(event)

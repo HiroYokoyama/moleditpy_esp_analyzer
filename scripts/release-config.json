@@ -1,0 +1,19 @@
+{
+  "source": "esp_analyzer/__init__.py",
+  "title": "ESP Analyzer",
+  "package": "esp_analyzer",
+  "archive": "esp_analyzer_{version}.zip",
+  "assets": [
+    "esp_analyzer_{version}.zip"
+  ],
+  "include": [
+    "README.md",
+    "LICENSE",
+    "COPYING",
+    "LICENSING.md"
+  ],
+  "exclude": [
+    "*/__pycache__/*",
+    "*/.git/*"
+  ]
+}

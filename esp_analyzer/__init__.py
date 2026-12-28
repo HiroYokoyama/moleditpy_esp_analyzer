@@ -1,0 +1,91 @@
+"""Plugin entry points and metadata for the ESP Analyzer plugin."""
+
+import logging
+import ntpath
+import os
+
+PLUGIN_NAME = "ESP Analyzer"
+PLUGIN_VERSION = "0.0.1"
+PLUGIN_AUTHOR = "HiroYokoyama"
+PLUGIN_DESCRIPTION = (
+    "Electrostatic potential (ESP) analysis of wavefunction files (.wfn, .wfx): "
+    "evaluates the exact quantum-mechanical electrostatic potential analytically on "
+    "electron-density isosurfaces, renders the color-mapped 3D surface, and reports "
+    "quantitative surface statistics and extrema."
+)
+PLUGIN_CATEGORY = "Analysis"
+PLUGIN_TAGS = ["Analysis", "DFT", "ESP"]
+PLUGIN_DEPENDENCIES = []
+PLUGIN_OPTIONAL_DEPENDENCIES = []
+PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
+PLUGIN_SUPPORTED_PYTHON_VERSION = ">=3.9"
+PLUGIN_LICENSE = "LGPL-3.0-or-later"
+
+WINDOW_ID = "esp_analyzer"
+_LOG = logging.getLogger(__name__)
+
+
+def _open_window(context):
+    """Show the window, reusing an open one."""
+    from .gui import EspDialog, discard
+
+    window = context.get_window(WINDOW_ID)
+    if window is None or not window.isVisible():
+        old, window = window, EspDialog(context, context.get_main_window())
+        context.register_window(WINDOW_ID, window)
+        if old is not None:
+            discard(old)
+    window.show()
+    window.raise_()
+    window.activateWindow()
+    return window
+
+
+def _find_file(path, project):
+    """*path*, or the file of that name beside *project*, or None."""
+    beside = os.path.join(os.path.dirname(project or ""), ntpath.basename(path))
+    for candidate in (path, beside if project else ""):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def initialize(context):
+    """Register the menu entry, the project handlers and the reset handler."""
+
+    def handle_reset():
+        window = context.get_window(WINDOW_ID)
+        try:
+            if window is not None and not window.opening:
+                window.close()
+        except RuntimeError as exc:  # the Qt object is already gone
+            _LOG.warning("ESP Analyzer: closing the window on reset failed: %s", exc)
+
+    def save_state():
+        window = context.get_window(WINDOW_ID)
+        try:
+            return window.state_for_project() if window is not None else {}
+        except RuntimeError:
+            return {}
+
+    def load_state(state):
+        path = state.get("wfn") if isinstance(state, dict) else None
+        if not isinstance(path, str) or not path:
+            return
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(0, lambda: reopen(path, state))
+
+    def reopen(path, state):
+        found = _find_file(path, context.get_current_file())
+        if found is None:
+            context.show_status_message(
+                f"ESP Analyzer: {os.path.basename(path)} was not found."
+            )
+            return
+        _open_window(context).restore(found, state)
+
+    context.register_save_handler(save_state)
+    context.register_load_handler(load_state)
+    context.register_document_reset_handler(handle_reset)
+    context.add_menu_action("Extensions/ESP Analyzer...", lambda: _open_window(context))

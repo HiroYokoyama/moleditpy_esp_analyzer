@@ -1,0 +1,265 @@
+"""Quantitative verification of exact ESP evaluation and surface analysis."""
+
+from __future__ import annotations
+
+import math
+import os
+
+import numpy as np
+import pytest
+
+from esp_analyzer.esp import ElectrostaticPotential, _boys_table, boys
+from esp_analyzer.surface import (
+    HARTREE_TO_KCAL,
+    build_density_surface,
+    compute_surface_statistics,
+    find_surface_extrema,
+    outside_cores,
+)
+from esp_analyzer.wavefunction import Wavefunction, read_wfn
+
+SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
+
+
+def test_boys_function_exact_values():
+    """F_m(0) = 1/(2m+1), F_0(t) = 0.5*sqrt(pi/t)*erf(sqrt(t)), and large-t continuity."""
+    order = 8
+    table = _boys_table(order)
+
+    # t = 0
+    f0 = boys(order, np.array([0.0]), table)[:, 0]
+    expected_zero = np.array([1.0 / (2 * m + 1) for m in range(order + 1)])
+    np.testing.assert_allclose(f0, expected_zero, rtol=1e-13, atol=1e-14)
+
+    # Moderate and large t
+    t_vals = np.array([1e-6, 0.05, 0.5, 2.5, 15.0, 39.99, 40.01, 100.0])
+    f_vals = boys(order, t_vals, table)
+    expected_f0 = np.array(
+        [0.5 * math.sqrt(math.pi / t) * math.erf(math.sqrt(t)) for t in t_vals]
+    )
+    np.testing.assert_allclose(f_vals[0], expected_f0, rtol=1e-12, atol=1e-14)
+
+    # Continuity across _LARGE_T = 40.0
+    assert abs(f_vals[0, 5] - f_vals[0, 6]) < 1e-4
+    assert abs(f_vals[order, 5] - f_vals[order, 6]) < 1e-10
+
+
+def test_analytic_1s_gaussian_hydrogen():
+    """Single normalized 1s Gaussian: V(r) = 1/r - erf(sqrt(2*alpha)*r)/r."""
+    alpha = 0.5
+    norm = (2.0 * alpha / math.pi) ** 0.75
+    wfn = Wavefunction(
+        symbols=["H"],
+        coords=[[0.0, 0.0, 0.0]],
+        charges=[1.0],
+        centers=[0],
+        types=[1],  # s
+        exponents=[alpha],
+        coefficients=[[norm]],
+        occ=[1.0],
+    )
+    esp = ElectrostaticPotential(wfn)
+    radii = np.array([0.1, 0.5, 1.0, 2.5, 5.0, 12.0])
+    points = np.column_stack([radii, np.zeros_like(radii), np.zeros_like(radii)])
+    values = esp.evaluate(points)
+    expected = np.array(
+        [1.0 / r - math.erf(math.sqrt(2.0 * alpha) * r) / r for r in radii]
+    )
+    np.testing.assert_allclose(values, expected, rtol=1e-11, atol=1e-12)
+
+    # Electronic potential at the origin (zero nuclear charge) = -2*sqrt(2*alpha/pi)
+    wfn_el = Wavefunction(
+        symbols=["H"],
+        coords=[[0.0, 0.0, 0.0]],
+        charges=[0.0],
+        centers=[0],
+        types=[1],
+        exponents=[alpha],
+        coefficients=[[norm]],
+        occ=[1.0],
+    )
+    v_origin = ElectrostaticPotential(wfn_el).evaluate([[0.0, 0.0, 0.0]])[0]
+    np.testing.assert_allclose(
+        v_origin, -2.0 * math.sqrt(2.0 * alpha / math.pi), rtol=1e-12
+    )
+
+
+def _numerical_laplacian(esp, point, h=1e-4):
+    """Central-difference Laplacian of V(r) at *point* (Bohr)."""
+    p = np.asarray(point, dtype=float)
+    stencil = np.array(
+        [
+            p,
+            p + [h, 0, 0],
+            p - [h, 0, 0],
+            p + [0, h, 0],
+            p - [0, h, 0],
+            p + [0, 0, h],
+            p - [0, 0, h],
+        ]
+    )
+    vals = esp.evaluate(stencil)
+    return float((vals[1:].sum() - 6.0 * vals[0]) / (h * h))
+
+
+@pytest.mark.parametrize("filename", ["h2o_631gd.wfn", "benzene.wfn"])
+def test_poisson_equation_on_real_wavefunctions(filename):
+    """Away from nuclei, exact V = V_nuc - V_el satisfies nabla^2 V(r) = 4*pi*rho(r)."""
+    wfn = read_wfn(os.path.join(SAMPLES, filename))
+    esp = ElectrostaticPotential(wfn)
+    # Pick off-nuclear test points
+    probe_points = np.array(
+        [
+            [0.6, 0.7, 0.8],
+            [-0.5, 1.1, -0.4],
+            [1.3, -0.9, 0.5],
+        ]
+    )
+    rho = wfn.density(probe_points)
+    for pt, r_val in zip(probe_points, rho):
+        lap_v = _numerical_laplacian(esp, pt, h=1e-4)
+        np.testing.assert_allclose(lap_v, 4.0 * math.pi * r_val, rtol=1e-4, atol=1e-6)
+
+
+def test_h2o_far_field_dipole_and_surface():
+    """H2O 6-31G(d): far-field V(R) matches exact dipole and surface has expected polarity."""
+    wfn = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    esp = ElectrostaticPotential(wfn)
+
+    # Compute exact wavefunction dipole moment numerically via 3D Gauss-Hermite?
+    # Even simpler: verify 1/R^2 scaling and orientation along molecular dipole axis.
+    o_coord = wfn.coords[0]
+    h_mid = 0.5 * (wfn.coords[1] + wfn.coords[2])
+    axis = h_mid - o_coord
+    axis = axis / np.linalg.norm(axis)
+
+    r1, r2 = 40.0, 80.0
+    v_pos_1, v_neg_1, v_pos_2 = esp.evaluate(
+        np.array([o_coord + r1 * axis, o_coord - r1 * axis, o_coord + r2 * axis])
+    )
+    # Positive on H side, negative on O lone-pair side
+    assert v_pos_1 > 0.0
+    assert v_neg_1 < 0.0
+    # Dipole decay: V(r1) / V(r2) ~ (r2 / r1)^2 = 4.0
+    np.testing.assert_allclose(v_pos_1 / v_pos_2, (r2 / r1) ** 2, rtol=2e-2)
+    # Dipole magnitude |mu| ~ R^2 * V(R) for H2O/6-31G(d) is ~0.85 a.u. (~2.1-2.2 Debye)
+    mu_est = r2 * r2 * v_pos_2
+    assert 0.65 < mu_est < 1.05
+
+    # Density isosurface at rho = 0.001 a.u.
+    pv = pytest.importorskip("pyvista")
+    assert pv is not None
+    surface = build_density_surface(wfn, isovalue=0.001, spacing=0.35, padding=5.0)
+    assert surface is not None and surface.n_points > 100
+    pts_bohr = np.asarray(surface.points, dtype=float) / 0.529177210903
+    vals = esp.evaluate(pts_bohr, workers=2)
+    stats = compute_surface_statistics(surface, vals)
+
+    # H2O at rho=0.001 a.u.: V_min ~ -0.08 to -0.05 a.u. (-50 to -30 kcal/mol),
+    # V_max ~ +0.06 to +0.10 a.u. (+35 to +65 kcal/mol)
+    assert -0.12 < stats["v_min_au"] < -0.04
+    assert 0.04 < stats["v_max_au"] < 0.14
+    assert stats["area_ang2"] > 20.0
+    assert stats["pos_area_ang2"] > 0.0
+    assert stats["neg_area_ang2"] > 0.0
+    assert 0.0 < stats["nu"] <= 0.25
+
+    extrema = find_surface_extrema(surface, vals, wfn=wfn)
+    kinds = {e["kind"] for e in extrema}
+    assert kinds == {"Max", "Min"}
+    assert any(e["nearest_atom"].startswith("O") for e in extrema if e["kind"] == "Min")
+    assert any(e["nearest_atom"].startswith("H") for e in extrema if e["kind"] == "Max")
+
+
+def test_benzene_symmetry_and_pi_cloud():
+    """Benzene: negative ESP above/below the pi ring and 6-fold symmetry."""
+    wfn = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    esp = ElectrostaticPotential(wfn)
+    center = wfn.coords.mean(axis=0)
+    # Normal to the ring plane from first two C-C vectors
+    v1 = wfn.coords[1] - wfn.coords[0]
+    v2 = wfn.coords[2] - wfn.coords[0]
+    normal = np.cross(v1, v2)
+    normal = normal / np.linalg.norm(normal)
+
+    # Above and below ring center at 3.5 Bohr: negative pi-cloud potential, symmetric
+    above, below = esp.evaluate([center + 3.5 * normal, center - 3.5 * normal])
+    assert above < -0.015
+    np.testing.assert_allclose(above, below, rtol=1e-6, atol=1e-7)
+
+    # Points 2.0 Bohr radially outside each H atom should be positive and equivalent
+    h_indices = [i for i, sym in enumerate(wfn.symbols) if sym == "H"]
+    assert len(h_indices) == 6
+    h_probes = []
+    for idx in h_indices:
+        radial = wfn.coords[idx] - center
+        radial = radial / np.linalg.norm(radial)
+        h_probes.append(wfn.coords[idx] + 2.0 * radial)
+    h_vals = esp.evaluate(h_probes)
+    assert (h_vals > 0.01).all()
+    np.testing.assert_allclose(h_vals, h_vals[0], rtol=1e-4, atol=1e-5)
+
+
+def test_wfx_edf_core_density_neutrality():
+    """HI LANL2DZ .wfx with EDF core density: neutral molecule decays as O(1/R^2), not O(1/R)."""
+    wfn = read_wfn(os.path.join(SAMPLES, "gaussian_hi_lanl2dz.wfx"))
+    assert len(wfn.core_coefficients) > 0
+
+    esp = ElectrostaticPotential(wfn)
+    # Full nuclear charges (1 + 53 = 54) match all_electrons (8 valence + 46 EDF core)
+    assert abs(esp.charges.sum() - wfn.all_electrons) < 1e-2
+    # At R = 60 Bohr, monopole error from missing 46 core electrons would be 46/60 = 0.77 a.u.!
+    # With EDF + full nuclear charge, |V(60 Bohr)| must be tiny (< 0.002 a.u.).
+    far_point = wfn.coords.mean(axis=0) + np.array([60.0, 0.0, 0.0])
+    v_far = float(esp.evaluate([far_point])[0])
+    assert abs(v_far) < 2e-3
+
+    # Poisson's equation also holds on the EDF wavefunction
+    probe = wfn.coords[1] + np.array([0.8, 0.5, 0.4])
+    lap_v = _numerical_laplacian(esp, probe, h=1e-4)
+    rho = float(wfn.density([probe])[0])
+    np.testing.assert_allclose(lap_v, 4.0 * math.pi * rho, rtol=1e-4, atol=1e-6)
+
+
+def test_water_dimer_and_cancellation():
+    """Water dimer evaluation and cooperative cancellation callbacks."""
+    wfn = read_wfn(os.path.join(SAMPLES, "water_dimer.wfn"))
+    with pytest.raises(InterruptedError):
+        ElectrostaticPotential(wfn, stop=lambda: True)
+
+    esp = ElectrostaticPotential(wfn)
+    pts = np.zeros((2500, 3))
+    pts[:, 0] = np.linspace(5.0, 15.0, 2500)
+    assert esp.evaluate(pts, progress=lambda _f: False) is None
+    assert len(esp.evaluate(np.zeros((0, 3)))) == 0
+
+
+def test_outside_cores_helper():
+    """Enclosed core shell inside _CORE_RADIUS is removed while outer surface stays."""
+    # Outer cube vertices (region 0) + tiny inner shell around origin (region 1)
+    outer = np.array(
+        [
+            [-2, -2, -2],
+            [2, -2, -2],
+            [-2, 2, -2],
+            [2, 2, -2],
+            [-2, -2, 2],
+            [2, -2, 2],
+            [-2, 2, 2],
+            [2, 2, 2],
+        ],
+        dtype=float,
+    )
+    inner = np.array(
+        [
+            [-0.1, -0.1, -0.1],
+            [0.1, 0.1, 0.1],
+        ],
+        dtype=float,
+    )
+    pts = np.vstack([outer, inner])
+    region = np.array([0] * len(outer) + [1] * len(inner))
+    keep = outside_cores(pts, region, coords=[[0.0, 0.0, 0.0]])
+    assert keep[: len(outer)].all()
+    assert not keep[len(outer) :].any()
+    assert HARTREE_TO_KCAL == pytest.approx(627.509474, rel=1e-6)

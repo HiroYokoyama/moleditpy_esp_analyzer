@@ -1,0 +1,204 @@
+"""GUI, worker, 3D rendering, CSV export, and project-lifecycle tests."""
+
+from __future__ import annotations
+
+import os
+from unittest.mock import MagicMock
+
+import pytest
+
+pytest.importorskip("PySide6")
+pytest.importorskip("rdkit")
+pv = pytest.importorskip("pyvista")
+
+from PySide6.QtCore import QCoreApplication
+
+import esp_analyzer as plugin
+from esp_analyzer import view
+from esp_analyzer.gui import EspDialog, export_csv, shortened
+
+SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
+
+
+class FakePlotter:
+    def __init__(self):
+        self.actors = {}
+        self.scalar_bars = set()
+        self.renders = 0
+
+    def add_mesh(self, mesh, name, scalar_bar_args=None, **_kwargs):
+        assert mesh.n_points > 0
+        self.actors[name] = mesh
+        if scalar_bar_args and "title" in scalar_bar_args:
+            self.scalar_bars.add(scalar_bar_args["title"])
+        return MagicMock()
+
+    def remove_actor(self, name, render=True):
+        self.actors.pop(name, None)
+
+    def remove_scalar_bar(self, title):
+        if title not in self.scalar_bars:
+            raise KeyError(title)
+        self.scalar_bars.remove(title)
+
+    def render(self):
+        self.renders += 1
+
+
+class FakeContext:
+    def __init__(self):
+        self.plotter = FakePlotter()
+        self._current_molecule = None
+        self.draw_calls = 0
+        self.windows = {}
+        self.menus = {}
+        self.resets = []
+        self.project = None
+        self.messages = []
+        self.modified = 0
+        self.save = None
+        self.load = None
+
+    @property
+    def current_molecule(self):
+        return self._current_molecule
+
+    @current_molecule.setter
+    def current_molecule(self, mol):
+        self._current_molecule = mol
+
+    def register_document_reset_handler(self, callback):
+        self.resets.append(callback)
+
+    def register_save_handler(self, callback):
+        self.save = callback
+
+    def register_load_handler(self, callback):
+        self.load = callback
+
+    def get_current_file(self):
+        return self.project
+
+    def show_status_message(self, message, timeout=3000):
+        self.messages.append(message)
+
+    def mark_project_modified(self):
+        self.modified += 1
+
+    def add_menu_action(self, path, callback):
+        self.menus[path] = callback
+
+    def get_window(self, key):
+        return self.windows.get(key)
+
+    def register_window(self, key, window):
+        self.windows[key] = window
+
+    def get_main_window(self):
+        return None
+
+    def draw_molecule_3d(self, mol):
+        self.draw_calls += 1
+        self.plotter.actors.clear()
+        self.plotter.actors["atoms"] = pv.Actor()
+
+    def enter_3d_viewer_mode(self):
+        pass
+
+    def reset_3d_camera(self):
+        pass
+
+
+@pytest.fixture
+def context(qapp):
+    ctx = FakeContext()
+    plugin.initialize(ctx)
+    yield ctx
+    for reset in ctx.resets:
+        reset()
+
+
+def test_menu_registration_and_window_open(context):
+    assert "Extensions/ESP Analyzer..." in context.menus
+    window = context.menus["Extensions/ESP Analyzer..."]()
+    assert isinstance(window, EspDialog)
+    assert window.isVisible()
+    # Reusing the open window returns the same instance
+    assert context.menus["Extensions/ESP Analyzer..."]() is window
+    window.close()
+
+
+def test_full_esp_workflow_and_controls(context, tmp_path):
+    window = context.menus["Extensions/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    assert context.current_molecule is not None
+    assert context.draw_calls == 1
+
+    # Use coarse spacing for a fast GUI test
+    window.spacing_spin.setValue(0.40)
+    window.padding_spin.setValue(5.0)
+    window.calculate()
+    assert window._worker is not None
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+
+    assert window.result is not None
+    assert view.ACTOR_SURFACE in context.plotter.actors
+    assert view.ACTOR_MAXIMA in context.plotter.actors
+    assert view.ACTOR_MINIMA in context.plotter.actors
+    assert window.table.rowCount() >= 2
+    assert context.modified >= 1
+
+    # Switch units to kcal/mol and verify scalar bar updates
+    window.units_combo.setCurrentText("kcal/mol")
+    assert view.BAR_TITLE_KCAL in context.plotter.scalar_bars
+
+    # Switch range modes
+    window.range_combo.setCurrentText("Min-Max")
+    assert not window.min_spin.isEnabled()
+    window.range_combo.setCurrentText("Manual")
+    assert window.min_spin.isEnabled()
+    window.min_spin.setValue(-30.0)
+    window.max_spin.setValue(30.0)
+
+    # Toggle surface and extrema visibility
+    window.show_surface_check.setChecked(False)
+    assert view.ACTOR_SURFACE not in context.plotter.actors
+    window.show_extrema_check.setChecked(False)
+    assert view.ACTOR_MAXIMA not in context.plotter.actors
+    assert view.ACTOR_MINIMA not in context.plotter.actors
+
+    # CSV export
+    csv_path = tmp_path / "esp_h2o.csv"
+    export_csv(
+        str(csv_path),
+        window.result["stats"],
+        window.result["extrema"],
+        "h2o_631gd.wfn",
+    )
+    text = csv_path.read_text(encoding="utf-8")
+    assert "Surface Area" in text
+    assert "V_min" in text
+    assert "Surface Extrema" in text
+
+    # Project save & restore
+    saved = context.save()
+    assert saved["wfn"] == wfn_path
+    assert saved["units"] == "kcal/mol"
+
+    window.close()
+    assert view.ACTOR_SURFACE not in context.plotter.actors
+
+    # Restore via dialog.restore
+    window2 = context.menus["Extensions/ESP Analyzer..."]()
+    window2.restore(wfn_path, saved)
+    assert window2.units_combo.currentText() == "kcal/mol"
+    assert window2.wfn is not None
+    window2.close()
+
+
+def test_shortened_helper():
+    assert shortened("short.wfn") == "short.wfn"
+    long_name = "a" * 80 + ".wfn"
+    assert len(shortened(long_name, length=30)) <= 30

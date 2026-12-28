@@ -1,0 +1,248 @@
+"""Electron-density isosurface extraction, ESP surface statistics, and extrema."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .wavefunction import BOHR_TO_ANGSTROM
+
+#: Conversion factor from Hartree/e (a.u.) to kcal/mol.
+HARTREE_TO_KCAL = 627.5094740631
+#: Angstrom; a closed surface piece staying this close to a nucleus is a core shell.
+_CORE_RADIUS = 0.6
+
+
+def outside_cores(points, region, coords):
+    """Mask of *points* excluding tiny enclosed shells inside an ECP atom core.
+
+    *points* and *coords* are in Angstrom; *region* labels connected pieces.
+    """
+    labels = np.unique(region)
+    if len(labels) <= 1:
+        return np.ones(len(points), dtype=bool)
+    pieces = [points[region == label] for label in labels]
+    low = np.array([p.min(axis=0) for p in pieces])
+    high = np.array([p.max(axis=0) for p in pieces])
+    keep = np.ones(len(points), dtype=bool)
+    centers = np.asarray(coords, dtype=float).reshape(-1, 3)
+    for k, piece in enumerate(pieces):
+        enclosed = ((low < low[k]) & (high > high[k])).all(axis=1).any()
+        if enclosed and any(
+            np.linalg.norm(piece - centre, axis=1).max() < _CORE_RADIUS
+            for centre in centers
+        ):
+            keep[region == labels[k]] = False
+    return keep
+
+
+def outer_surface(surface, coords):
+    """The triangles of *surface* that are not enclosed inside an atom core."""
+    import pyvista as pv
+
+    parts = surface.connectivity()
+    points = np.asarray(parts.points, dtype=float)
+    keep = outside_cores(points, np.asarray(parts.point_data["RegionId"]), coords)
+    if keep.all():
+        return surface
+    triangles = np.asarray(parts.faces).reshape(-1, 4)[:, 1:]
+    triangles = (np.cumsum(keep) - 1)[triangles[keep[triangles].all(axis=1)]]
+    if len(triangles) == 0:
+        return pv.PolyData()
+    sizes = np.full((len(triangles), 1), 3)
+    return pv.PolyData(points[keep], np.hstack([sizes, triangles]))
+
+
+def build_density_surface(
+    wfn, isovalue=0.001, spacing=0.25, padding=6.0, progress=None, stop=None
+):
+    """Build the electron-density isosurface (in Angstrom) from *wfn*.
+
+    *isovalue* is in a.u. (e/Bohr^3); *spacing* and *padding* are in Bohr.
+    Returns a PyVista PolyData mesh in Angstrom, or None if the isosurface is
+    empty or cancelled.
+    """
+    import pyvista as pv
+
+    if isovalue <= 0:
+        raise ValueError("Isovalue must be positive.")
+    if spacing <= 0:
+        raise ValueError("Grid spacing must be positive.")
+
+    low = wfn.coords.min(axis=0) - padding
+    high = wfn.coords.max(axis=0) + padding
+    dims = np.maximum(2, np.ceil((high - low) / spacing).astype(int) + 1)
+
+    grid = pv.ImageData(
+        dimensions=tuple(int(d) for d in dims),
+        spacing=(spacing * BOHR_TO_ANGSTROM,) * 3,
+        origin=tuple(float(v) for v in (low * BOHR_TO_ANGSTROM)),
+    )
+    points_bohr = np.asarray(grid.points, dtype=float) / BOHR_TO_ANGSTROM
+    total = len(points_bohr)
+    rho = np.empty(total, dtype=float)
+    chunk_size = max(1000, 1_500_000 // max(1, len(wfn.exponents)))
+    for start in range(0, total, chunk_size):
+        if stop is not None and stop():
+            raise InterruptedError("stopped by the user")
+        end = min(total, start + chunk_size)
+        rho[start:end] = wfn.density(points_bohr[start:end])
+        if progress is not None and progress(end / total) is False:
+            return None
+
+    grid.point_data["rho"] = rho
+    surface = grid.contour([float(isovalue)], scalars="rho")
+    if surface.n_points == 0:
+        return None
+    surface = outer_surface(surface, wfn.coords * BOHR_TO_ANGSTROM)
+    return surface if surface.n_points > 0 else None
+
+
+def compute_surface_statistics(surface, values_au):
+    """Area-weighted Politzer-Murray descriptors of ESP on *surface* (Angstrom).
+
+    *values_au* are the electrostatic potential values at the mesh vertices
+    (in Hartree/e). Returns a dict with areas (Angstrom^2), extrema (a.u. and
+    kcal/mol), averages, variances, balance parameter nu, and internal charge
+    separation Pi.
+    """
+    points = np.asarray(surface.points, dtype=float)
+    values = np.asarray(values_au, dtype=float)
+    if len(points) == 0 or len(values) != len(points):
+        raise ValueError("Surface vertices and ESP values must be non-empty and match.")
+
+    faces = np.asarray(surface.faces, dtype=int).reshape(-1, 4)[:, 1:]
+    v0 = points[faces[:, 0]]
+    v1 = points[faces[:, 1]]
+    v2 = points[faces[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    tri_v = (values[faces[:, 0]] + values[faces[:, 1]] + values[faces[:, 2]]) / 3.0
+
+    total_area = float(areas.sum())
+    pos_mask = tri_v >= 0.0
+    neg_mask = ~pos_mask
+    pos_area = float(areas[pos_mask].sum())
+    neg_area = float(areas[neg_mask].sum())
+
+    if total_area > 0.0:
+        v_mean = float(np.dot(areas, tri_v) / total_area)
+        pi_au = float(np.dot(areas, np.abs(tri_v - v_mean)) / total_area)
+    else:
+        v_mean = float(values.mean())
+        pi_au = float(np.abs(values - v_mean).mean())
+
+    if pos_area > 0.0:
+        v_pos_mean = float(np.dot(areas[pos_mask], tri_v[pos_mask]) / pos_area)
+        sigma_pos_sq = float(
+            np.dot(areas[pos_mask], (tri_v[pos_mask] - v_pos_mean) ** 2) / pos_area
+        )
+    else:
+        v_pos_mean = 0.0
+        sigma_pos_sq = 0.0
+
+    if neg_area > 0.0:
+        v_neg_mean = float(np.dot(areas[neg_mask], tri_v[neg_mask]) / neg_area)
+        sigma_neg_sq = float(
+            np.dot(areas[neg_mask], (tri_v[neg_mask] - v_neg_mean) ** 2) / neg_area
+        )
+    else:
+        v_neg_mean = 0.0
+        sigma_neg_sq = 0.0
+
+    sigma_tot_sq = sigma_pos_sq + sigma_neg_sq
+    nu = (
+        float((sigma_pos_sq * sigma_neg_sq) / (sigma_tot_sq**2))
+        if sigma_tot_sq > 0.0
+        else 0.0
+    )
+
+    min_idx = int(np.argmin(values))
+    max_idx = int(np.argmax(values))
+
+    return {
+        "n_points": len(points),
+        "n_triangles": len(faces),
+        "area_ang2": total_area,
+        "pos_area_ang2": pos_area,
+        "neg_area_ang2": neg_area,
+        "v_min_au": float(values[min_idx]),
+        "v_max_au": float(values[max_idx]),
+        "v_min_kcal": float(values[min_idx] * HARTREE_TO_KCAL),
+        "v_max_kcal": float(values[max_idx] * HARTREE_TO_KCAL),
+        "min_point_ang": tuple(float(x) for x in points[min_idx]),
+        "max_point_ang": tuple(float(x) for x in points[max_idx]),
+        "v_mean_au": v_mean,
+        "v_pos_mean_au": v_pos_mean,
+        "v_neg_mean_au": v_neg_mean,
+        "sigma_pos_sq_au2": sigma_pos_sq,
+        "sigma_neg_sq_au2": sigma_neg_sq,
+        "sigma_tot_sq_au2": sigma_tot_sq,
+        "nu": nu,
+        "pi_au": pi_au,
+    }
+
+
+def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.5):
+    """Find local maxima and minima of *values_au* on the triangulated *surface*.
+
+    Extrema of the same kind within *merge_radius* Angstrom are merged, keeping
+    the more extreme point. Returns a list of dicts sorted with maxima
+    descending followed by minima ascending.
+    """
+    points = np.asarray(surface.points, dtype=float)
+    values = np.asarray(values_au, dtype=float)
+    faces = np.asarray(surface.faces, dtype=int).reshape(-1, 4)[:, 1:]
+    n = len(points)
+    if n == 0 or len(faces) == 0:
+        return []
+
+    neighbors = [set() for _ in range(n)]
+    for a, b, c in faces:
+        neighbors[a].update((b, c))
+        neighbors[b].update((a, c))
+        neighbors[c].update((a, b))
+
+    raw_max, raw_min = [], []
+    for i, nbrs in enumerate(neighbors):
+        if not nbrs:
+            continue
+        nbr_vals = values[list(nbrs)]
+        vi = values[i]
+        if vi >= nbr_vals.max() and vi > nbr_vals.min():
+            raw_max.append(i)
+        elif vi <= nbr_vals.min() and vi < nbr_vals.max():
+            raw_min.append(i)
+
+    def _merge(indices, descending):
+        ordered = sorted(indices, key=lambda idx: values[idx], reverse=descending)
+        kept = []
+        for idx in ordered:
+            pt = points[idx]
+            if all(
+                np.linalg.norm(pt - points[other]) >= merge_radius for other in kept
+            ):
+                kept.append(idx)
+        return kept
+
+    kept_max = _merge(raw_max, descending=True)
+    kept_min = _merge(raw_min, descending=False)
+
+    coords_ang = wfn.coords * BOHR_TO_ANGSTROM if wfn is not None else None
+
+    def _entry(kind, idx):
+        pt = points[idx]
+        val = float(values[idx])
+        nearest = ""
+        if coords_ang is not None and len(coords_ang) > 0:
+            atom_idx = int(np.argmin(np.linalg.norm(coords_ang - pt, axis=1)))
+            nearest = f"{wfn.symbols[atom_idx]}{atom_idx + 1}"
+        return {
+            "kind": kind,
+            "value_au": val,
+            "value_kcal": val * HARTREE_TO_KCAL,
+            "x_ang": float(pt[0]),
+            "y_ang": float(pt[1]),
+            "z_ang": float(pt[2]),
+            "nearest_atom": nearest,
+        }
+
+    return [_entry("Max", i) for i in kept_max] + [_entry("Min", i) for i in kept_min]
