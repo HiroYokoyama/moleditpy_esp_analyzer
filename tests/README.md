@@ -13,14 +13,14 @@ Gaussian 16:
 
 `test_fixture_privacy.py` checks that they name no user, machine or path.
 
-The automated tests verify Boys functions $F_0 \dots F_8$, the analytical 1s Gaussian
-potential, Poisson's equation $\nabla^2 V(\mathbf{r}) = 4\pi\rho(\mathbf{r})$, six-fold
+The automated tests verify Boys functions F₀…F₈, the analytical 1s Gaussian
+potential, Poisson's equation ∇²V(r) = 4πρ(r), six-fold
 symmetry of benzene, and ECP+EDF neutrality. None of them needs or contains output of
 Multiwfn.
 
 ## Notice: comparison with Multiwfn
 
-During development the total electrostatic potential $V(\mathbf{r})$ of water
+During development the total electrostatic potential V(r) of water
 (`h2o_631gd.wfn`, RHF/6-31G(d)) was also compared, by hand, with Multiwfn 3.8(dev), update
 of 8 December 2024. No code of Multiwfn is included in or distributed with this plugin, and
 its author has not reviewed or endorsed it.
