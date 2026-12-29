@@ -699,3 +699,92 @@ def test_numerical_regression_points_and_full_surface():
         assert st["v_min_au"] == pytest.approx(exp_vmin, abs=1e-5), fname
         assert st["v_max_au"] == pytest.approx(exp_vmax, abs=1e-5), fname
         assert st["v_mean_au"] == pytest.approx(exp_vmean, abs=1e-5), fname
+
+
+def test_atomic_number_empty_symbol_and_bsse_ghost_atoms(tmp_path):
+    """Empty symbols fall back to charge; zero-charge BSSE ghosts always map to Z=0."""
+    from esp_analyzer.cube import _atomic_number, export_gaussian_cube
+
+    assert _atomic_number("", 6.5) == 6
+    assert _atomic_number("", 8.0) == 8
+    assert _atomic_number("", 0.0) == 0
+    assert _atomic_number("", -1.0) == 0
+    assert _atomic_number("C", 0.0) == 0  # BSSE element-labeled ghost atom
+    assert _atomic_number("D", 0.0) == 0
+    assert _atomic_number("D", 1.0) == 1
+    assert _atomic_number("T", 1.0) == 1
+    assert _atomic_number("I", 7.0) == 53  # ECP effective charge still resolves I
+    assert _atomic_number("O", float("nan")) == 0
+    assert _atomic_number("O") == 8
+    assert _atomic_number("") == 0
+
+    wfn = Wavefunction(
+        symbols=["", "C"],
+        coords=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        charges=[6.5, 0.0],
+        centers=[0, 1],
+        types=[1, 1],
+        exponents=[0.5, 0.4],
+        coefficients=[[0.7, 0.2]],
+        occ=[2.0],
+    )
+    out = tmp_path / "empty_and_ghost.cube"
+    assert export_gaussian_cube(str(out), wfn, spacing=1.0, padding=1.0, kind="esp")
+    lines = out.read_text(encoding="utf-8").splitlines()
+    # First atom: empty symbol, charge 6.5 -> Z = 6
+    assert int(lines[6].split()[0]) == 6
+    assert float(lines[6].split()[1]) == pytest.approx(6.5)
+    # Second atom: BSSE ghost labeled "C" with charge 0.0 -> Z = 0
+    assert int(lines[7].split()[0]) == 0
+    assert float(lines[7].split()[1]) == pytest.approx(0.0)
+
+
+def test_ecp_core_cavity_removed_at_high_isovalues_and_multi_molecule_kept():
+    """Coreless LANL2DZ HI strips enclosed I core cavities at >=0.065 a.u.; water dimer keeps both monomers."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    hi = read_wfn(os.path.join(SAMPLES, "gaussian_hi_lanl2dz.wfx"))
+    hi.core_centers = np.zeros(0, dtype=int)
+    hi.core_exponents = np.zeros(0)
+    hi.core_coefficients = np.zeros(0)
+    iodine_ang = hi.coords[1] * BOHR_TO_ANGSTROM
+
+    # At iso = 0.065 and 0.080 a.u., I core cavity reaches > 0.6 Angstrom but must be stripped.
+    for iso, expected_n_points in ((0.065, 1562), (0.080, 1394)):
+        surf = build_density_surface(hi, isovalue=iso, spacing=0.25, padding=5.0)
+        assert surf is not None
+        parts = surf.connectivity()
+        n_regions = len(np.unique(parts.point_data["RegionId"]))
+        assert n_regions == 1
+        assert surf.n_points == expected_n_points
+        min_dist_i = float(np.linalg.norm(surf.points - iodine_ang, axis=1).min())
+        assert min_dist_i > 0.85
+
+    # Verify cleaned iso = 0.080 ESP statistics match the true outer surface (not contaminated by core)
+    surf80 = build_density_surface(hi, isovalue=0.080, spacing=0.25, padding=5.0)
+    vals80 = ElectrostaticPotential(hi).evaluate(surf80.points / BOHR_TO_ANGSTROM)
+    stats80 = compute_surface_statistics(surf80, vals80)
+    assert stats80["area_ang2"] == pytest.approx(15.810699, rel=1e-4)
+    assert stats80["v_max_au"] == pytest.approx(0.924957, rel=1e-4)
+    assert stats80["sigma_tot_sq_au2"] == pytest.approx(0.015864, rel=1e-3)
+
+    # At iso = 0.100 a.u., H and I valence shells pinch apart (neither is an enclosed core cavity).
+    surf100 = build_density_surface(hi, isovalue=0.100, spacing=0.25, padding=5.0)
+    assert surf100 is not None
+    parts100 = surf100.connectivity()
+    assert len(np.unique(parts100.point_data["RegionId"])) == 2
+
+    # Multi-molecule complex (water dimer) keeps ALL outer molecular surfaces.
+    dimer = read_wfn(os.path.join(SAMPLES, "water_dimer.wfn"))
+    for iso in (0.065, 0.100):
+        surf_d = build_density_surface(dimer, isovalue=iso, spacing=0.25, padding=5.0)
+        assert surf_d is not None
+        parts_d = surf_d.connectivity()
+        assert len(np.unique(parts_d.point_data["RegionId"])) == 2
+
+    # All-electron cage (cubane) has no missing cores, so its internal cage void is not misstripped.
+    cubane = read_wfn(os.path.join(SAMPLES, "cubane.wfn"))
+    surf_c = build_density_surface(cubane, isovalue=0.065, spacing=0.25, padding=5.0)
+    assert surf_c is not None
+    assert len(np.unique(surf_c.connectivity().point_data["RegionId"])) == 2
