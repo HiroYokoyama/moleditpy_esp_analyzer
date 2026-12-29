@@ -26,6 +26,13 @@ from esp_analyzer.wavefunction import Wavefunction, WfnError, read_wfn
 SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
 
+def test_capital_label_of_an_ecp_atom_from_gamess():
+    """GAMESS, BiH3, RHF/SBKJC: "BI" with charge 5 is bismuth, not boron."""
+    wfn = read_wfn(os.path.join(SAMPLES, "gamess_bih3_sbkjc.wfn"))
+    assert wfn.symbols == ["Bi", "H", "H", "H"]
+    assert wfn.missing_cores() == [0]
+
+
 def test_boys_function_exact_values():
     """F_m(0) = 1/(2m+1), F_0(t) = 0.5*sqrt(pi/t)*erf(sqrt(t)), and large-t continuity."""
     order = 8
