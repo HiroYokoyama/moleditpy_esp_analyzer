@@ -11,7 +11,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("rdkit")
 pv = pytest.importorskip("pyvista")
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QEvent
 
 import esp_analyzer as plugin
 from esp_analyzer import view
@@ -119,6 +119,14 @@ def context(qapp):
     yield ctx
     for reset in ctx.resets:
         reset()
+    for win in list(ctx.windows.values()):
+        try:
+            win.deleteLater()
+        except RuntimeError:
+            pass
+    ctx.windows.clear()
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     QCoreApplication.processEvents()
 
 
@@ -292,3 +300,194 @@ def test_gui_cube_export(context, tmp_path, monkeypatch):
     assert out_cube.is_file()
     assert f"Wrote {out_cube}" in context.messages
     window.close()
+
+
+def test_escape_reject_clears_actors_and_stops_worker(context):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    window.spacing_spin.setValue(0.45)
+    window.padding_spin.setValue(4.0)
+    window.calculate()
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+    assert view.ACTOR_SURFACE in context.plotter.actors
+
+    # Pressing Escape triggers reject() -> closeEvent(), hiding window and clearing actors
+    ev = QKeyEvent(
+        QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
+    )
+    QApplication.sendEvent(window, ev)
+    assert not window.isVisible()
+    assert view.ACTOR_SURFACE not in context.plotter.actors
+    assert view.ACTOR_MAXIMA not in context.plotter.actors
+    assert view.ACTOR_MINIMA not in context.plotter.actors
+
+    # Direct reject() while a worker is running stops the worker and hides the dialog
+    window2 = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    assert window2.load_file(wfn_path)
+    window2.spacing_spin.setValue(0.35)
+    window2.calculate()
+    assert window2._worker is not None
+    window2.reject()
+    QCoreApplication.processEvents()
+    assert not window2.isVisible()
+    assert window2._worker is None
+
+
+def test_open_window_recovers_after_cpp_deletion(context):
+    class DeletedWindow:
+        def isVisible(self):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+        def deleteLater(self):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+    # Deleted window whose isVisible() raises RuntimeError
+    context.register_window(plugin.WINDOW_ID, DeletedWindow())
+    window = plugin._open_window(context)
+    assert isinstance(window, EspDialog)
+    assert window.isVisible()
+    window.close()
+
+    # Hidden window whose deleteLater() raises RuntimeError
+    class DyingHiddenWindow:
+        def isVisible(self):
+            return False
+
+        def deleteLater(self):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+    context.register_window(plugin.WINDOW_ID, DyingHiddenWindow())
+    window2 = plugin._open_window(context)
+    assert isinstance(window2, EspDialog)
+    assert window2.isVisible()
+    window2.close()
+
+
+def test_build_molecule_deuterium_and_tritium():
+    from esp_analyzer.gui import build_molecule
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM, Wavefunction
+
+    coords_bohr = [
+        [0.0, 0.0, 0.0],
+        [0.757 / BOHR_TO_ANGSTROM, 0.586 / BOHR_TO_ANGSTROM, 0.0],
+        [-0.757 / BOHR_TO_ANGSTROM, 0.586 / BOHR_TO_ANGSTROM, 0.0],
+    ]
+    wfn = Wavefunction(
+        symbols=["O", "D", "T"],
+        coords=coords_bohr,
+        charges=[8.0, 1.0, 1.0],
+        centers=[0],
+        types=[1],
+        exponents=[0.5],
+        coefficients=[[0.7]],
+        occ=[2.0],
+    )
+    mol = build_molecule(wfn)
+    atoms = list(mol.GetAtoms())
+    assert [a.GetAtomicNum() for a in atoms] == [8, 1, 1]
+    assert [a.GetIsotope() for a in atoms] == [0, 2, 3]
+    assert mol.GetNumBonds() == 2
+
+
+def test_export_cube_aborts_if_closed_during_dialog(context, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    out_cube = tmp_path / "should_not_exist.cube"
+
+    def _close_and_return(*_a, **_kw):
+        window.close()
+        return (str(out_cube), "ESP Cube (*.cube)")
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", _close_and_return)
+    window.export_cube()
+    assert window._worker is None
+    assert not out_cube.exists()
+
+
+def test_worker_delete_later_and_single_redraw_render(context, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    from esp_analyzer.gui import CubeExportWorker, EspWorker
+
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    window.spacing_spin.setValue(0.45)
+    window.padding_spin.setValue(4.0)
+    window.calculate()
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
+    assert window._worker is None
+    assert window.findChildren(EspWorker) == []
+
+    # Single plotter.render() per _redraw() call
+    before_renders = context.plotter.renders
+    window._redraw()
+    assert context.plotter.renders - before_renders == 1
+
+    # CubeExportWorker is also cleaned up via deleteLater
+    out_cube = tmp_path / "cleanup.cube"
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *_a, **_kw: (str(out_cube), "ESP Cube (*.cube)"),
+    )
+    window.spacing_spin.setValue(1.0)
+    window.padding_spin.setValue(2.0)
+    window.export_cube()
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
+    assert window._worker is None
+    assert window.findChildren(CubeExportWorker) == []
+
+    # Nested _updating_range guard in restore() leaves flag clean and doesn't break redraw
+    window.restore(wfn_path, {"units": "kcal/mol", "cmap": "viridis", "opacity": 0.7})
+    assert window._updating_range is False
+    assert window.units_combo.currentText() == "kcal/mol"
+    assert window.cmap_combo.currentText() == "viridis"
+    window.close()
+
+
+def test_state_for_project_empty_when_closed_and_close_survives_dead_plotter(context):
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    # Visible dialog saves project state
+    assert window.state_for_project().get("wfn") == wfn_path
+    assert context.save().get("wfn") == wfn_path
+
+    # Closing the dialog clears zombie project state
+    window.close()
+    assert window.state_for_project() == {}
+    assert context.save() == {}
+
+    # Closing when the plotter has already been torn down does not raise RuntimeError
+    window2 = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    assert window2.load_file(wfn_path)
+
+    class DeadPlotter:
+        def remove_actor(self, *_a, **_kw):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+        def remove_scalar_bar(self, *_a, **_kw):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+        def render(self):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+    context.plotter = DeadPlotter()
+    window2.close()
+    assert not window2.isVisible()

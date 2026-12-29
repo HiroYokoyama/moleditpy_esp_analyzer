@@ -32,6 +32,7 @@ def draw_esp_surface(
     opacity=0.85,
     bar_title=BAR_TITLE_AU,
     fmt="%.3f",
+    render=True,
 ):
     """Draw *surface* colored by *values* within *limits* on *plotter*."""
     if plotter is None:
@@ -55,10 +56,11 @@ def draw_esp_surface(
             "position_x": 0.175,
         },
     )
-    plotter.render()
+    if render:
+        plotter.render()
 
 
-def draw_extrema_markers(plotter, extrema, radius=0.14):
+def draw_extrema_markers(plotter, extrema, radius=0.14, render=True):
     """Draw spheres at local surface maxima (blue) and minima (red)."""
     import pyvista as pv
 
@@ -88,7 +90,8 @@ def draw_extrema_markers(plotter, extrema, radius=0.14):
             smooth_shading=True,
             name=ACTOR_MINIMA,
         )
-    plotter.render()
+    if render:
+        plotter.render()
 
 
 def clear_esp_surface(plotter):

@@ -453,16 +453,21 @@ def test_invalid_wavefunction_values_rejected():
     with pytest.raises(IndexError):
         Wavefunction(**{**base, "types": [36]})
 
-    # Shape mismatches / empty orbital data: clean WfnError, no IndexError
-    # or silently ignored extra coefficients.
-    for change in (
-        {"coefficients": [[0.7, 0.1]]},
-        {"coefficients": np.zeros((0, 1))},
-        {"coefficients": np.zeros((1, 0))},
-        {"occ": []},
-        {"occ": [1.0, 1.0]},
+    # Shape mismatches / empty orbital data: Wavefunction rejects them on
+    # construction, and validate_wavefunction / ElectrostaticPotential reject
+    # mutated objects with a clean WfnError (no IndexError or silent ignore).
+    for attr, bad_val in (
+        ("coefficients", np.asarray([[0.7, 0.1]], dtype=float)),
+        ("coefficients", np.zeros((0, 1))),
+        ("coefficients", np.zeros((1, 0))),
+        ("occupations", np.asarray([], dtype=float)),
+        ("occupations", np.asarray([1.0, 1.0], dtype=float)),
     ):
-        wfn = Wavefunction(**{**base, **change})
+        kw_key = "occ" if attr == "occupations" else attr
+        with pytest.raises(ValueError):
+            Wavefunction(**{**base, kw_key: bad_val})
+        wfn = Wavefunction(**base)
+        setattr(wfn, attr, bad_val)
         with pytest.raises(WfnError):
             validate_wavefunction(wfn)
         with pytest.raises(WfnError):
@@ -518,15 +523,119 @@ def test_nonfinite_grid_parameters_rejected(tmp_path):
         find_surface_extrema(sphere, bad)
 
 
-def test_cube_export_rejects_singular_grid_point(tmp_path):
-    """A grid point on a nucleus gives inf ESP; no invalid cube may be written."""
-    from esp_analyzer.cube import export_gaussian_cube
+def test_cube_writer_rejects_nonfinite_data(tmp_path):
+    """write_gaussian_cube rejects non-finite arrays without creating a file."""
+    from esp_analyzer.cube import write_gaussian_cube
 
     wfn = Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1])
-    out = tmp_path / "singular.cube"
-    with pytest.raises(ValueError, match="non-finite"):
-        export_gaussian_cube(str(out), wfn, spacing=0.25, padding=6.0, kind="esp")
-    assert not out.exists()
+    for bad_val in (float("inf"), float("nan")):
+        out = tmp_path / f"bad_{bad_val}.cube"
+        arr = np.zeros((2, 2, 2), dtype=float)
+        arr[0, 0, 0] = bad_val
+        with pytest.raises(ValueError, match="non-finite"):
+            write_gaussian_cube(str(out), wfn, arr, [0.0, 0.0, 0.0], 0.5)
+        assert not out.exists()
+
+
+def test_cube_export_avoids_nuclear_singularities(tmp_path):
+    """Default ESP cube export shifts off nuclei: no +inf crash and no 1e15 spike."""
+    from esp_analyzer.cube import _choose_grid_origin, export_gaussian_cube
+
+    # Check origin clearance across standard spacings for all affected fixtures
+    for fname in ("h2o_631gd.wfn", "cubane.wfn", "gaussian_hi_lanl2dz.wfx"):
+        wfn = read_wfn(os.path.join(SAMPLES, fname))
+        for sp in (0.50, 0.25, 0.20, 0.15, 0.10):
+            base_low = wfn.coords.min(axis=0) - 6.0
+            origin = _choose_grid_origin(base_low, sp, wfn.coords)
+            assert (origin <= base_low + 1e-12).all()
+            frac = (wfn.coords - origin) / sp
+            min_dist = float(np.linalg.norm(frac - np.rint(frac), axis=1).min()) * sp
+            assert min_dist >= 0.1 * sp, (fname, sp, min_dist)
+
+    # Full ESP cube exports on default/integer-multiple spacing & padding
+    cases = [
+        (
+            "single_H",
+            Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1]),
+            0.25,
+            2.0,
+        ),
+        ("h2o_631gd.wfn", None, 0.25, 6.0),
+        ("gaussian_hi_lanl2dz.wfx", None, 0.25, 6.0),
+        ("cubane.wfn", None, 0.50, 2.0),
+    ]
+    for label, wfn, sp, pad in cases:
+        if wfn is None:
+            wfn = read_wfn(os.path.join(SAMPLES, label))
+        out = tmp_path / f"{label}.cube"
+        ok = export_gaussian_cube(
+            str(out), wfn, spacing=sp, padding=pad, kind="esp", workers=2
+        )
+        assert ok is True
+        lines = out.read_text(encoding="utf-8").splitlines()
+        n_atoms = int(lines[2].split()[0])
+        vals = np.array(
+            [float(tok) for line in lines[6 + n_atoms :] for tok in line.split()]
+        )
+        assert np.isfinite(vals).all(), label
+        assert vals.max() < 500.0, (label, vals.max())
+
+
+def test_cube_negative_three_digit_exponent_token_separation(tmp_path):
+    """Values like -1.23456E-120 stay whitespace-separated from preceding tokens."""
+    from esp_analyzer.cube import write_gaussian_cube
+
+    wfn = Wavefunction(["H"], [[0, 0, 0]], [1], [0], [1], [0.5], [[0.7]], [1])
+    arr = np.array(
+        [[[1.23456e-120, -1.23456e-120, -9.87654e-250, -1.0e-100, 0.0, -2.5e-150]]],
+        dtype=float,
+    )
+    out = tmp_path / "tiny_exp.cube"
+    write_gaussian_cube(str(out), wfn, arr, [-1.0, -1.0, -1.0], 0.5)
+    lines = out.read_text(encoding="utf-8").splitlines()
+    data_line = lines[7]
+    tokens = data_line.split()
+    assert len(tokens) == 6
+    parsed = np.array([float(t) for t in tokens])
+    np.testing.assert_allclose(parsed, arr.ravel(), rtol=1e-5, atol=0.0)
+
+
+def test_cube_ecp_edf_atom_charges_consistent(tmp_path):
+    """ESP and density cubes for ECP+EDF .wfx write consistent full nuclear charges."""
+    from esp_analyzer.cube import export_gaussian_cube
+
+    wfn = read_wfn(os.path.join(SAMPLES, "gaussian_hi_lanl2dz.wfx"))
+    esp_cube = tmp_path / "hi_esp.cube"
+    rho_cube = tmp_path / "hi_rho.cube"
+    assert export_gaussian_cube(str(esp_cube), wfn, spacing=1.0, padding=2.0, kind="esp")
+    assert export_gaussian_cube(
+        str(rho_cube), wfn, spacing=1.0, padding=2.0, kind="density"
+    )
+    esp_lines = esp_cube.read_text(encoding="utf-8").splitlines()
+    rho_lines = rho_cube.read_text(encoding="utf-8").splitlines()
+    # Grid header (origin + voxel axes) and atom lines must match identically
+    assert esp_lines[2:8] == rho_lines[2:8]
+    # Iodine atom line should carry full nuclear charge 53.0
+    i_tokens = rho_lines[7].split()
+    assert int(i_tokens[0]) == 53
+    assert float(i_tokens[1]) == pytest.approx(53.0, abs=1e-2)
+
+
+def test_outer_surface_non_triangulated_mesh():
+    """outer_surface triangulates non-triangular PolyData instead of raising ValueError."""
+    pv = pytest.importorskip("pyvista")
+    from esp_analyzer.surface import outer_surface
+
+    outer_box = pv.Cube(x_length=4.0, y_length=4.0, z_length=4.0)
+    inner_box = pv.Cube(x_length=0.2, y_length=0.2, z_length=0.2)
+    combined = outer_box.merge(inner_box)
+    assert not combined.is_all_triangles
+
+    cleaned = outer_surface(combined, coords=[[0.0, 0.0, 0.0]])
+    assert cleaned.is_all_triangles
+    assert cleaned.n_points == outer_box.n_points
+    # All points of inner core cube were removed
+    assert np.linalg.norm(cleaned.points, axis=1).min() > 1.0
 
 
 def test_numerical_regression_points_and_full_surface():
@@ -581,7 +690,8 @@ def test_numerical_regression_points_and_full_surface():
     for fname, sp, exp_area, exp_vmin, exp_vmax, exp_vmean in surf_cases:
         wfn = read_wfn(os.path.join(SAMPLES, fname))
         mesh = outer_surface(
-            build_density_surface(wfn, isovalue=0.001, spacing=sp), wfn.coords
+            build_density_surface(wfn, isovalue=0.001, spacing=sp),
+            wfn.coords * BOHR_TO_ANGSTROM,
         )
         vals = ElectrostaticPotential(wfn).evaluate(mesh.points / BOHR_TO_ANGSTROM)
         st = compute_surface_statistics(mesh, vals)

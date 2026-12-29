@@ -81,8 +81,49 @@ def write_gaussian_cube(
             for iy in range(ny):
                 row = data[ix, iy, :]
                 for start in range(0, nz, 6):
-                    line = "".join(f"{val:13.5E}" for val in row[start : start + 6])
+                    line = "".join(f"{val:14.5E}" for val in row[start : start + 6])
                     handle.write(line + "\n")
+
+
+def _choose_grid_origin(base_low, spacing, coords, min_clearance_frac=0.15):
+    """Shift *base_low* by a sub-voxel offset if any nucleus sits near a grid node.
+
+    Keeps the grid origin <= *base_low* so the requested padding is preserved,
+    and ensures every nucleus stays clear of grid nodes (preventing 1/r
+    singularities and extreme spikes in ESP cube exports).
+    """
+    base_low = np.asarray(base_low, dtype=float)
+    coords = np.asarray(coords, dtype=float).reshape(-1, 3)
+
+    def _clearance(origin):
+        frac = (coords - origin) / spacing
+        delta = frac - np.rint(frac)
+        return float(np.linalg.norm(delta, axis=1).min())
+
+    best_origin = base_low
+    best_frac = _clearance(base_low)
+    if best_frac >= min_clearance_frac:
+        return best_origin
+
+    half = base_low - 0.5 * spacing
+    half_frac = _clearance(half)
+    if half_frac > best_frac:
+        best_origin, best_frac = half, half_frac
+    if best_frac >= min_clearance_frac:
+        return best_origin
+
+    for denom in (4, 8):
+        grid = [k / denom for k in range(denom)]
+        for sx in grid:
+            for sy in grid:
+                for sz in grid:
+                    cand = base_low - np.array([sx, sy, sz], dtype=float) * spacing
+                    frac = _clearance(cand)
+                    if frac > best_frac:
+                        best_origin, best_frac = cand, frac
+        if best_frac >= min_clearance_frac:
+            break
+    return best_origin
 
 
 def export_gaussian_cube(
@@ -112,8 +153,9 @@ def export_gaussian_cube(
     if len(wfn.coords) == 0:
         raise ValueError("Wavefunction has no atoms to define a grid.")
 
-    low = wfn.coords.min(axis=0) - padding
+    base_low = wfn.coords.min(axis=0) - padding
     high = wfn.coords.max(axis=0) + padding
+    low = _choose_grid_origin(base_low, spacing, wfn.coords)
     dims = np.maximum(2, np.ceil((high - low) / spacing).astype(int) + 1)
     nx, ny, nz = (int(d) for d in dims)
 
@@ -141,7 +183,7 @@ def export_gaussian_cube(
             values[start:end] = wfn.density(points_bohr[start:end])
             if progress is not None and progress(end / total) is False:
                 return False
-        charges = wfn.charges
+        charges = ElectrostaticPotential._nuclear_charges(wfn)
         comment1 = f"ESP Analyzer (v{PLUGIN_VERSION}) - Electron Density (a.u.)"
 
     comment2 = (
