@@ -23,6 +23,8 @@ _STEP = 0.1
 _TAYLOR = 6
 #: Hermite centres times points handled at once.
 _BLOCK = 60_000
+#: Relaxed MP2 and CI densities have natural occupations slightly below zero.
+_LOWEST_OCCUPATION = -0.1
 
 
 def _boys_table(order):
@@ -166,7 +168,7 @@ def validate_wavefunction(wfn):
         raise WfnError("Primitive exponents must be positive.")
     if len(core_exponents) and (core_exponents <= 0).any():
         raise WfnError("EDF core exponents must be positive.")
-    if (occupations < 0).any():
+    if (occupations < _LOWEST_OCCUPATION).any():
         raise WfnError("Orbital occupations must not be negative.")
     if len(centers) and (centers.min() < 0 or centers.max() >= len(coords)):
         raise WfnError("A function of the file belongs to no atom.")
