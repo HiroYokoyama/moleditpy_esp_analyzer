@@ -60,6 +60,15 @@ def discard(window):
         window.deleteLater()
 
 
+def file_stamp(path):
+    """Modification time and size of *path*, or None if it cannot be read."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
 def shortened(name, length=50):
     """Shorten a long file name from the middle so it does not widen the window."""
     if len(name) <= length:
@@ -370,6 +379,7 @@ class EspDialog(QDialog):
         self.result = None
         self.opening = False
         self._molecule = None
+        self._stamp = None
         self._worker = None
         self._progress = None
         self._updating_range = False
@@ -560,6 +570,7 @@ class EspDialog(QDialog):
 
         Without *load_molecule* the file must belong to the molecule already shown.
         """
+        stamp = file_stamp(path)  # before reading, to notice a write meanwhile
         try:
             wfn = read_wfn(path)
             validate_wavefunction(wfn)
@@ -591,6 +602,7 @@ class EspDialog(QDialog):
         view.clear_all(self.context.plotter)
         self.wfn = wfn
         self._molecule = molecule
+        self._stamp = stamp
         self.path = path
         self.result = None
         self.calculate_button.setEnabled(True)
@@ -651,22 +663,39 @@ class EspDialog(QDialog):
             self.timer.stop()
             return
         if not self.is_shown():
-            self.timer.stop()
-            self._cancel_worker()
-            view.clear_all(self.context.plotter)
-            self.wfn = None
-            self.path = ""
-            self.result = None
-            self._molecule = None
-            self.calculate_button.setEnabled(False)
-            self._sync_export_buttons()
-            self.table.setRowCount(0)
-            self.file_label.setText("No wavefunction file loaded.")
-            self.summary_label.setText(
-                "Another molecule is shown; ESP results cleared."
-            )
+            self._forget_file("Another molecule is shown; ESP results cleared.")
         elif self._overlay_is_missing():
             self._redraw()
+
+    def _forget_file(self, reason):
+        """Drop the wavefunction and everything calculated from it."""
+        self.timer.stop()
+        self._cancel_worker()
+        view.clear_all(self.context.plotter)
+        self.wfn = None
+        self.path = ""
+        self.result = None
+        self._molecule = None
+        self._stamp = None
+        self.calculate_button.setEnabled(False)
+        self._sync_export_buttons()
+        self.table.setRowCount(0)
+        self.file_label.setText("No wavefunction file loaded.")
+        self.summary_label.setText(reason)
+
+    def _reload_if_rewritten(self):
+        """Read the file again if it changed on disk; False if that failed."""
+        stamp = file_stamp(self.path)
+        if stamp is None or stamp == self._stamp:
+            return True
+        name = os.path.basename(self.path)
+        if not self.load_file(self.path):
+            self._forget_file(f"{name} changed on disk and was not read again.")
+            return False
+        self.context.show_status_message(
+            f"ESP Analyzer: {name} changed on disk and was read again."
+        )
+        return True
 
     def _overlay_is_missing(self):
         """Whether MoleditPy removed actors that should be shown, by redrawing."""
@@ -723,7 +752,7 @@ class EspDialog(QDialog):
 
     def calculate(self):
         """Start background ESP calculation."""
-        if self.wfn is None:
+        if self.wfn is None or not self._reload_if_rewritten():
             return
         self._cancel_worker()
         isovalue = self.isovalue_spin.value()
@@ -1023,6 +1052,8 @@ class EspDialog(QDialog):
                 "ESP Analyzer: calculation in progress; cube export is "
                 "available when it finishes."
             )
+            return
+        if not self._reload_if_rewritten():
             return
         wfn = self.wfn
         source_path = self.path

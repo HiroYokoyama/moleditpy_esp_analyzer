@@ -762,3 +762,48 @@ def test_loading_a_file_asks_about_unsaved_changes(context, monkeypatch):
     host.edit_actions_manager.clear_all.assert_called_once_with(skip_check=True)
     assert window.isVisible()
     assert context.current_molecule.GetNumAtoms() == 3
+
+
+def test_rewritten_file_is_read_again(context, tmp_path, monkeypatch):
+    """A new calculation must not use the old content of a rewritten file."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    with open(os.path.join(SAMPLES, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        text = handle.read()
+    path = tmp_path / "water.wfn"
+    path.write_text(text, encoding="utf-8")
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    assert window.load_file(str(path))
+    window.spacing_spin.setValue(0.8)
+    first = window.wfn
+
+    def calculate():
+        window.calculate()
+        window._worker.wait(30_000)
+        QCoreApplication.processEvents()
+
+    calculate()
+    assert window.wfn is first
+
+    path.write_text("rewritten " + text, encoding="utf-8")
+    calculate()
+    assert window.wfn is not first
+    assert window.wfn.title.startswith("rewritten")
+    assert window.result is not None
+    assert any("read again" in message for message in context.messages)
+
+    # Cube export recomputes from the wavefunction, so it has to notice as well.
+    second = window.wfn
+    path.write_text("again " + text, encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_kw: ("", ""))
+    window.export_cube()
+    assert window.wfn is not second
+
+    # An unreadable new content leaves no result of the old one.
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: None)
+    path.write_text("not a wavefunction", encoding="utf-8")
+    window.calculate()
+    assert window._worker is None
+    assert window.wfn is None
+    assert window.result is None
+    assert not window.export_button.isEnabled()
