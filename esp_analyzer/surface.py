@@ -10,34 +10,95 @@ from .wavefunction import BOHR_TO_ANGSTROM
 
 #: Conversion factor from Hartree/e (a.u.) to kcal/mol.
 HARTREE_TO_KCAL = 627.5094740631
-#: Angstrom; a closed surface piece staying this close to a nucleus is a core shell.
-_CORE_RADIUS = 0.6
 
 
-def outside_cores(points, region, coords):
-    """Mask of *points* excluding tiny enclosed shells inside an ECP atom core.
+def _outward_gradient_flux(points, faces, wfn):
+    """Flux of grad(rho) outward across a closed triangulated component.
+
+    Positive for a hollow low-density cavity (rho < iso inside, rho > iso
+    outside) and negative for an outer molecular surface (rho > iso inside).
+    Independent of triangle winding because signed volume orients the normals.
+    """
+    v0 = points[faces[:, 0]]
+    v1 = points[faces[:, 1]]
+    v2 = points[faces[:, 2]]
+    normals = np.cross(v1 - v0, v2 - v0)
+    centroids = (v0 + v1 + v2) / 3.0
+    origin = centroids.mean(axis=0)
+    signed_vol = float(np.einsum("ij,ij->i", centroids - origin, normals).sum())
+    if signed_vol == 0.0:
+        return None
+    if signed_vol < 0.0:
+        normals = -normals
+    _, grad = wfn.gradient(centroids / BOHR_TO_ANGSTROM)
+    return float(np.einsum("ij,ij->i", grad, normals).sum())
+
+
+def outside_cores(points, region, coords, *, wfn=None, isovalue=None, faces=None):
+    """Mask of *points* excluding enclosed cavities inside an ECP atom core.
 
     *points* and *coords* are in Angstrom; *region* labels connected pieces.
+    When *wfn* is provided, only enclosed components that surround a
+    ``wfn.missing_cores()`` nucleus (with ``rho < isovalue`` when given) and
+    exhibit an outward density gradient (low-density interior) are removed.
+    Without *wfn*, any component strictly enclosed by another component's
+    bounding box and containing a nuclear coordinate is treated as a core shell.
     """
     labels = np.unique(region)
     if len(labels) <= 1:
         return np.ones(len(points), dtype=bool)
+    centers = np.asarray(coords, dtype=float).reshape(-1, 3)
+    if len(centers) == 0:
+        return np.ones(len(points), dtype=bool)
+
+    if wfn is not None:
+        coreless = wfn.missing_cores()
+        if not coreless:
+            return np.ones(len(points), dtype=bool)
+        if isovalue is not None:
+            rho_nuclei = wfn.density(wfn.coords)
+            coreless = [idx for idx in coreless if rho_nuclei[idx] < isovalue]
+            if not coreless:
+                return np.ones(len(points), dtype=bool)
+        target_centers = centers[coreless]
+    else:
+        target_centers = centers
+
     pieces = [points[region == label] for label in labels]
     low = np.array([p.min(axis=0) for p in pieces])
     high = np.array([p.max(axis=0) for p in pieces])
     keep = np.ones(len(points), dtype=bool)
-    centers = np.asarray(coords, dtype=float).reshape(-1, 3)
+    face_arr = (
+        np.asarray(faces, dtype=int).reshape(-1, 3) if faces is not None else None
+    )
+
     for k, piece in enumerate(pieces):
         enclosed = ((low < low[k]) & (high > high[k])).all(axis=1).any()
-        if enclosed and any(
-            np.linalg.norm(piece - centre, axis=1).max() < _CORE_RADIUS
-            for centre in centers
-        ):
-            keep[region == labels[k]] = False
+        if not enclosed:
+            continue
+        inside_mask = ((target_centers >= low[k]) & (target_centers <= high[k])).all(
+            axis=1
+        )
+        if not inside_mask.any():
+            continue
+        if wfn is not None:
+            label = labels[k]
+            flux = None
+            if face_arr is not None:
+                piece_faces = face_arr[(region[face_arr] == label).all(axis=1)]
+                if len(piece_faces) > 0:
+                    flux = _outward_gradient_flux(points, piece_faces, wfn)
+            if flux is None:
+                ref = target_centers[inside_mask].mean(axis=0)
+                _, grad = wfn.gradient(piece / BOHR_TO_ANGSTROM)
+                flux = float(np.einsum("ij,ij->i", grad, piece - ref).mean())
+            if flux <= 0.0:
+                continue
+        keep[region == labels[k]] = False
     return keep
 
 
-def outer_surface(surface, coords):
+def outer_surface(surface, coords, *, wfn=None, isovalue=None):
     """The triangles of *surface* that are not enclosed inside an atom core."""
     import pyvista as pv
 
@@ -45,10 +106,17 @@ def outer_surface(surface, coords):
         surface = surface.triangulate()
     parts = surface.connectivity()
     points = np.asarray(parts.points, dtype=float)
-    keep = outside_cores(points, np.asarray(parts.point_data["RegionId"]), coords)
+    triangles = np.asarray(parts.faces).reshape(-1, 4)[:, 1:]
+    keep = outside_cores(
+        points,
+        np.asarray(parts.point_data["RegionId"]),
+        coords,
+        wfn=wfn,
+        isovalue=isovalue,
+        faces=triangles,
+    )
     if keep.all():
         return surface
-    triangles = np.asarray(parts.faces).reshape(-1, 4)[:, 1:]
     triangles = (np.cumsum(keep) - 1)[triangles[keep[triangles].all(axis=1)]]
     if len(triangles) == 0:
         return pv.PolyData()
@@ -106,7 +174,12 @@ def build_density_surface(
     surface = grid.contour([float(isovalue)], scalars="rho")
     if surface.n_points == 0:
         return None
-    surface = outer_surface(surface, wfn.coords * BOHR_TO_ANGSTROM)
+    surface = outer_surface(
+        surface,
+        wfn.coords * BOHR_TO_ANGSTROM,
+        wfn=wfn,
+        isovalue=isovalue,
+    )
     return surface if surface.n_points > 0 else None
 
 

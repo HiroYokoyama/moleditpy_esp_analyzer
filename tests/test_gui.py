@@ -505,3 +505,171 @@ def test_host_knows_that_bond_orders_are_unknown(context, monkeypatch):
     assert mol.GetIntProp("_xyz_skip_checks") == 1
     assert sum(atom.GetTotalNumHs() for atom in mol.GetAtoms()) == 0
     assert mol.GetRingInfo().NumRings() == 1
+
+
+def test_build_molecule_bsse_ghost_atoms_unbonded():
+    """Zero-charge BSSE element-labeled ghost atoms become Z=0 with no spurious bonds."""
+    from esp_analyzer.gui import build_molecule
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM, Wavefunction
+
+    coords_bohr = [
+        [0.0, 0.0, 0.0],
+        [0.757 / BOHR_TO_ANGSTROM, 0.586 / BOHR_TO_ANGSTROM, 0.0],
+        [-0.757 / BOHR_TO_ANGSTROM, 0.586 / BOHR_TO_ANGSTROM, 0.0],
+        [0.0, 0.8 / BOHR_TO_ANGSTROM, 0.0],  # close to O/H, would bond if treated as C
+    ]
+    wfn = Wavefunction(
+        symbols=["O", "H", "H", "C"],
+        coords=coords_bohr,
+        charges=[8.0, 1.0, 1.0, 0.0],
+        centers=[0],
+        types=[1],
+        exponents=[0.5],
+        coefficients=[[0.7]],
+        occ=[2.0],
+    )
+    mol = build_molecule(wfn)
+    atoms = list(mol.GetAtoms())
+    assert [a.GetAtomicNum() for a in atoms] == [8, 1, 1, 0]
+    assert atoms[3].GetDegree() == 0
+    assert mol.GetNumBonds() == 2
+
+
+def test_restore_failed_load_preserves_state_and_rejects_nonfinite(
+    context, tmp_path, monkeypatch
+):
+    """restore() keeps previous state consistent if load_file() fails and ignores NaN/inf."""
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: None)
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    window.spacing_spin.setValue(0.45)
+    window.padding_spin.setValue(4.0)
+    window.calculate()
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+
+    prev_result = window.result
+    prev_rows = window.table.rowCount()
+    assert prev_result is not None and prev_rows > 0
+    assert window.export_button.isEnabled()
+
+    corrupt = tmp_path / "corrupt.wfn"
+    corrupt.write_text("not a valid wfn file\n", encoding="utf-8")
+    assert (
+        window.restore(str(corrupt), {"isovalue": 0.05, "units": "kcal/mol"}) is False
+    )
+    # Previous state must remain intact (no zombie UI/3D with result=None)
+    assert window.result is prev_result
+    assert window.path == wfn_path
+    assert window.table.rowCount() == prev_rows
+    assert window.export_button.isEnabled()
+    assert view.ACTOR_SURFACE in context.plotter.actors
+    assert window.isovalue_spin.value() == pytest.approx(0.0010)
+    assert window.units_combo.currentText() == "a.u."
+
+    # Non-finite values must not clamp spinboxes to extremes
+    assert (
+        window.restore(
+            wfn_path,
+            {
+                "isovalue": float("nan"),
+                "spacing": float("inf"),
+                "padding": float("-inf"),
+                "opacity": float("nan"),
+            },
+        )
+        is True
+    )
+    assert window.isovalue_spin.value() == pytest.approx(0.0010)
+    assert window.spacing_spin.value() == pytest.approx(0.45)
+    assert window.padding_spin.value() == pytest.approx(4.0)
+    assert window.opacity_spin.value() == pytest.approx(0.85)
+    window.close()
+
+
+def test_progress_dialog_no_autoclose_and_no_leak(context):
+    """QProgressDialog stays open across 100% stage boundaries and is deleted on close."""
+    from PySide6.QtWidgets import QProgressDialog
+
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    window.spacing_spin.setValue(0.45)
+    window.padding_spin.setValue(4.0)
+
+    # Check flags and mid-stage 100% behavior directly
+    window._show_progress("Stage 1...")
+    dlg = window._progress
+    assert dlg is not None
+    assert dlg.autoClose() is False
+    assert dlg.autoReset() is False
+    dlg.show()
+    assert dlg.isVisible()
+    dlg.setValue(100)
+    assert dlg.isVisible()
+    window._close_progress()
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
+    assert window.findChildren(QProgressDialog) == []
+
+    # Repeated calculation runs must not accumulate QProgressDialog children
+    for _ in range(2):
+        window.calculate()
+        window._worker.wait(30_000)
+        QCoreApplication.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QCoreApplication.processEvents()
+        assert window.findChildren(QProgressDialog) == []
+    window.close()
+
+
+def test_export_reentrancy_and_stale_during_file_dialog(context, tmp_path, monkeypatch):
+    """Re-entrant export calls or stale changes during QFileDialog do not write/spawn."""
+    from PySide6.QtWidgets import QFileDialog
+
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    window.spacing_spin.setValue(0.45)
+    window.padding_spin.setValue(4.0)
+    window.calculate()
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+
+    csv_out = tmp_path / "stale_export.csv"
+    calls = {"csv": 0}
+
+    def _dialog_makes_stale(*_a, **_kw):
+        calls["csv"] += 1
+        # Re-entrant call while dialog is open must be ignored
+        window.export_results()
+        window.export_cube()
+        # Mutate parameter so shown result becomes stale before dialog returns
+        window.isovalue_spin.setValue(0.0020)
+        return (str(csv_out), "CSV files (*.csv)")
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", _dialog_makes_stale)
+    window.export_results()
+    assert calls["csv"] == 1
+    assert not csv_out.exists()
+    assert window._worker is None
+
+    # Re-entrant cube export while dialog is open must also be ignored
+    cube_out = tmp_path / "reentrant.cube"
+    calls["cube"] = 0
+
+    def _dialog_cube_reentrant(*_a, **_kw):
+        calls["cube"] += 1
+        window.export_cube()
+        return ("", "")
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", _dialog_cube_reentrant)
+    window.export_cube()
+    assert calls["cube"] == 1
+    assert not cube_out.exists()
+    assert window._worker is None
+    window.close()

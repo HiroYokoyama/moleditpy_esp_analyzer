@@ -11,13 +11,21 @@ from .esp import ElectrostaticPotential
 from .wavefunction import _ELEMENTS
 
 
-def _atomic_number(symbol, charge=0.0):
-    """Integer atomic number from *symbol* (or *charge* fallback)."""
+def _atomic_number(symbol, charge=None):
+    """Integer atomic number from *symbol* (or *charge* fallback).
+
+    Atoms with zero, negative, or non-finite charge (such as BSSE
+    element-labeled ghost atoms) always return 0.
+    """
+    if charge is not None:
+        charge = float(charge)
+        if not math.isfinite(charge) or charge <= 0.0:
+            return 0
     if symbol in ("D", "T"):
         return 1
-    if symbol in _ELEMENTS:
+    if symbol and symbol in _ELEMENTS[1:]:
         return _ELEMENTS.index(symbol)
-    if charge > 0.0:
+    if charge is not None and charge > 0.0:
         return round(charge)
     return 0
 

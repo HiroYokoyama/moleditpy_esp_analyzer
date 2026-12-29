@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import logging
+import math
 import os
+import threading
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
@@ -76,24 +78,47 @@ def build_molecule(wfn):
     for index, (symbol, xyz) in enumerate(
         zip(wfn.symbols, wfn.coords * BOHR_TO_ANGSTROM)
     ):
-        if symbol in ("D", "T"):
+        charge = float(wfn.charges[index]) if index < len(wfn.charges) else 0.0
+        if not math.isfinite(charge) or charge <= 0.0:
+            number = 0
+        elif symbol in ("D", "T"):
             number = 1
         else:
             try:
                 number = table.GetAtomicNumber(symbol)
             except RuntimeError:
-                number = 0
+                rounded = round(charge)
+                number = rounded if 1 <= rounded <= 118 else 0
         atom = Chem.Atom(number)
-        if symbol == "D":
-            atom.SetIsotope(2)
-        elif symbol == "T":
-            atom.SetIsotope(3)
+        if number == 1:
+            if symbol == "D":
+                atom.SetIsotope(2)
+            elif symbol == "T":
+                atom.SetIsotope(3)
         atom.SetNoImplicit(True)
         mol.AddAtom(atom)
         conformer.SetAtomPosition(index, Point3D(*map(float, xyz)))
     mol.AddConformer(conformer)
     if all(atom.GetAtomicNum() for atom in mol.GetAtoms()):
         rdDetermineBonds.DetermineConnectivity(mol)
+    else:
+        real_indices = [
+            i for i, atom in enumerate(mol.GetAtoms()) if atom.GetAtomicNum() > 0
+        ]
+        if len(real_indices) >= 2:
+            sub = Chem.RWMol()
+            sub_conf = Chem.Conformer(len(real_indices))
+            for new_idx, old_idx in enumerate(real_indices):
+                sub.AddAtom(Chem.Atom(mol.GetAtomWithIdx(old_idx).GetAtomicNum()))
+                sub_conf.SetAtomPosition(new_idx, conformer.GetAtomPosition(old_idx))
+            sub.AddConformer(sub_conf)
+            rdDetermineBonds.DetermineConnectivity(sub)
+            for bond in sub.GetBonds():
+                mol.AddBond(
+                    real_indices[bond.GetBeginAtomIdx()],
+                    real_indices[bond.GetEndAtomIdx()],
+                    bond.GetBondType(),
+                )
     result = mol.GetMol()
     result.UpdatePropertyCache(strict=False)
     Chem.FastFindRings(result)
@@ -126,9 +151,14 @@ class EspWorker(QThread):
         self._isovalue = float(isovalue)
         self._spacing = float(spacing)
         self._padding = float(padding)
+        self._stop_event = threading.Event()
+
+    def requestInterruption(self):
+        self._stop_event.set()
+        super().requestInterruption()
 
     def _stopped(self):
-        return self.isInterruptionRequested()
+        return self._stop_event.is_set()
 
     def run(self):
         try:
@@ -211,9 +241,14 @@ class CubeExportWorker(QThread):
         self._padding = float(padding)
         self._kind = kind
         self._source_name = source_name
+        self._stop_event = threading.Event()
+
+    def requestInterruption(self):
+        self._stop_event.set()
+        super().requestInterruption()
 
     def _stopped(self):
-        return self.isInterruptionRequested()
+        return self._stop_event.is_set()
 
     def run(self):
         label = (
@@ -314,6 +349,7 @@ class EspDialog(QDialog):
         self._worker = None
         self._progress = None
         self._updating_range = False
+        self._in_file_dialog = False
         self._closing = False
         self._last_scale = 1.0
 
@@ -477,13 +513,19 @@ class EspDialog(QDialog):
             self.load_file(path)
 
     def choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open Wavefunction File",
-            os.path.dirname(self.path) if self.path else "",
-            "Wavefunction files (*.wfn *.wfx);;All files (*)",
-        )
-        if path:
+        if self._in_file_dialog:
+            return
+        self._in_file_dialog = True
+        try:
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Open Wavefunction File",
+                os.path.dirname(self.path) if self.path else "",
+                "Wavefunction files (*.wfn *.wfx);;All files (*)",
+            )
+        finally:
+            self._in_file_dialog = False
+        if path and self.isVisible():
             self.load_file(path)
 
     def load_file(self, path, load_molecule=True):
@@ -602,6 +644,8 @@ class EspDialog(QDialog):
         progress.setWindowTitle(PLUGIN_NAME)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(300)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
         progress.canceled.connect(self._cancel_worker)
         self._progress = progress
 
@@ -612,6 +656,7 @@ class EspDialog(QDialog):
             progress.blockSignals(True)
             progress.reset()
             progress.close()
+            progress.deleteLater()
 
     def _cancel_worker(self):
         worker = self._worker
@@ -810,6 +855,8 @@ class EspDialog(QDialog):
         plotter.render()
 
     def export_results(self):
+        if self._in_file_dialog:
+            return
         if self._worker is not None:
             self.context.show_status_message(
                 "ESP Analyzer: calculation in progress; CSV export is "
@@ -820,21 +867,33 @@ class EspDialog(QDialog):
             if self._result_is_stale():
                 self._mark_stale()
             return
-        default_dir = os.path.dirname(self.path) if self.path else ""
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export ESP Results",
-            os.path.join(default_dir, "esp_results.csv"),
-            "CSV files (*.csv);;All files (*)",
-        )
-        if not path or not self.isVisible() or self.result is None:
+        result = self.result
+        source_path = self.path
+        default_dir = os.path.dirname(source_path) if source_path else ""
+        self._in_file_dialog = True
+        try:
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export ESP Results",
+                os.path.join(default_dir, "esp_results.csv"),
+                "CSV files (*.csv);;All files (*)",
+            )
+        finally:
+            self._in_file_dialog = False
+        if (
+            not path
+            or not self.isVisible()
+            or self._worker is not None
+            or self.result is not result
+            or self._result_is_stale()
+        ):
             return
         try:
             export_csv(
                 path,
-                self.result["stats"],
-                self.result["extrema"],
-                os.path.basename(self.path),
+                result["stats"],
+                result["extrema"],
+                os.path.basename(source_path),
             )
         except OSError as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
@@ -848,6 +907,8 @@ class EspDialog(QDialog):
         surface result does not block this. A running worker does: starting
         a cube export must never silently cancel a calculation.
         """
+        if self._in_file_dialog:
+            return
         if self.wfn is None:
             return
         if self._worker is not None:
@@ -856,21 +917,27 @@ class EspDialog(QDialog):
                 "available when it finishes."
             )
             return
-        default_dir = os.path.dirname(self.path) if self.path else ""
+        wfn = self.wfn
+        source_path = self.path
+        default_dir = os.path.dirname(source_path) if source_path else ""
         stem = (
-            os.path.splitext(os.path.basename(self.path))[0]
-            if self.path
+            os.path.splitext(os.path.basename(source_path))[0]
+            if source_path
             else "molecule"
         )
         esp_filter = "ESP Cube (*.cube)"
         rho_filter = "Electron Density Cube (*.cube)"
-        path, selected = QFileDialog.getSaveFileName(
-            self,
-            "Export Gaussian Cube",
-            os.path.join(default_dir, f"{stem}_esp.cube"),
-            f"{esp_filter};;{rho_filter}",
-        )
-        if not path or not self.isVisible() or self.wfn is None:
+        self._in_file_dialog = True
+        try:
+            path, selected = QFileDialog.getSaveFileName(
+                self,
+                "Export Gaussian Cube",
+                os.path.join(default_dir, f"{stem}_esp.cube"),
+                f"{esp_filter};;{rho_filter}",
+            )
+        finally:
+            self._in_file_dialog = False
+        if not path or not self.isVisible() or self.wfn is not wfn:
             return
         if self._worker is not None:
             self.context.show_status_message(
@@ -882,11 +949,11 @@ class EspDialog(QDialog):
         self.calculate_button.setEnabled(False)
         worker = CubeExportWorker(
             path,
-            self.wfn,
+            wfn,
             self.spacing_spin.value(),
             self.padding_spin.value(),
             kind=kind,
-            source_name=os.path.basename(self.path),
+            source_name=os.path.basename(source_path),
             parent=self,
         )
         self._worker = worker
@@ -919,8 +986,8 @@ class EspDialog(QDialog):
 
     def restore(self, path, state):
         """Restore saved project settings and load *path*."""
-        self._cancel_worker()
-        self.result = None
+        if not self.load_file(path, load_molecule=False):
+            return False
         if isinstance(state, dict):
             was = self._updating_range
             self._updating_range = True
@@ -932,17 +999,22 @@ class EspDialog(QDialog):
                     ("opacity", self.opacity_spin),
                 ):
                     if key in state:
+                        raw = state[key]
+                        if isinstance(raw, bool):
+                            continue
                         try:
-                            spin.setValue(float(state[key]))
+                            val = float(raw)
                         except (TypeError, ValueError):
-                            pass
+                            continue
+                        if math.isfinite(val):
+                            spin.setValue(val)
                 if state.get("units") in ("a.u.", "kcal/mol"):
                     self.units_combo.setCurrentText(state["units"])
                 if state.get("cmap") in view.COLORMAPS:
                     self.cmap_combo.setCurrentText(state["cmap"])
             finally:
                 self._updating_range = was
-        self.load_file(path, load_molecule=False)
+        return True
 
     def reject(self):
         if self._closing:
