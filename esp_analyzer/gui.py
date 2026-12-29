@@ -76,11 +76,18 @@ def build_molecule(wfn):
     for index, (symbol, xyz) in enumerate(
         zip(wfn.symbols, wfn.coords * BOHR_TO_ANGSTROM)
     ):
-        try:
-            number = table.GetAtomicNumber(symbol)
-        except RuntimeError:
-            number = 0
+        if symbol in ("D", "T"):
+            number = 1
+        else:
+            try:
+                number = table.GetAtomicNumber(symbol)
+            except RuntimeError:
+                number = 0
         atom = Chem.Atom(number)
+        if symbol == "D":
+            atom.SetIsotope(2)
+        elif symbol == "T":
+            atom.SetIsotope(3)
         atom.SetNoImplicit(True)
         mol.AddAtom(atom)
         conformer.SetAtomPosition(index, Point3D(*map(float, xyz)))
@@ -294,6 +301,7 @@ class EspDialog(QDialog):
         self._worker = None
         self._progress = None
         self._updating_range = False
+        self._closing = False
         self._last_scale = 1.0
 
         self.setWindowTitle(f"{PLUGIN_NAME} (v{PLUGIN_VERSION})")
@@ -570,6 +578,7 @@ class EspDialog(QDialog):
         worker.succeeded.connect(self._on_succeeded)
         worker.failed.connect(self._on_failed)
         worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(worker.deleteLater)
 
         self._show_progress("Calculating electrostatic potential...")
         worker.start()
@@ -605,6 +614,7 @@ class EspDialog(QDialog):
                 (worker.succeeded, succeeded_slot),
                 (worker.failed, self._on_failed),
                 (worker.finished, self._on_worker_finished),
+                (worker.finished, worker.deleteLater),
             ):
                 try:
                     signal.disconnect(slot)
@@ -613,6 +623,7 @@ class EspDialog(QDialog):
             if worker.isRunning():
                 worker.requestInterruption()
                 worker.wait()
+            worker.deleteLater()
         self._close_progress()
         self.calculate_button.setEnabled(self.wfn is not None)
         self._sync_export_buttons()
@@ -677,6 +688,7 @@ class EspDialog(QDialog):
         old_min = self.min_spin.value()
         old_max = self.max_spin.value()
         manual = self.range_combo.currentText() == "Manual"
+        was = self._updating_range
         self._updating_range = True
         try:
             self.min_spin.setDecimals(decimals)
@@ -687,7 +699,7 @@ class EspDialog(QDialog):
                 self.min_spin.setValue(old_min * factor)
                 self.max_spin.setValue(old_max * factor)
         finally:
-            self._updating_range = False
+            self._updating_range = was
         self._sync_range_controls()
         self._redraw()
 
@@ -715,12 +727,13 @@ class EspDialog(QDialog):
             eps = 0.01 if self._use_kcal() else 1e-4
             low -= eps
             high += eps
+        was = self._updating_range
         self._updating_range = True
         try:
             self.min_spin.setValue(low)
             self.max_spin.setValue(high)
         finally:
-            self._updating_range = False
+            self._updating_range = was
 
     def _populate_results(self):
         if self.result is None:
@@ -771,16 +784,17 @@ class EspDialog(QDialog):
                 opacity=self.opacity_spin.value(),
                 bar_title=bar_title,
                 fmt=fmt,
+                render=False,
             )
         else:
             view.clear_esp_surface(plotter)
-            plotter.render()
 
         if self.show_extrema_check.isChecked():
-            view.draw_extrema_markers(plotter, self.result["extrema"])
+            view.draw_extrema_markers(plotter, self.result["extrema"], render=False)
         else:
             view.clear_extrema_markers(plotter)
-            plotter.render()
+
+        plotter.render()
 
     def export_results(self):
         if self._worker is not None:
@@ -800,7 +814,7 @@ class EspDialog(QDialog):
             os.path.join(default_dir, "esp_results.csv"),
             "CSV files (*.csv);;All files (*)",
         )
-        if not path:
+        if not path or not self.isVisible() or self.result is None:
             return
         try:
             export_csv(
@@ -843,7 +857,7 @@ class EspDialog(QDialog):
             os.path.join(default_dir, f"{stem}_esp.cube"),
             f"{esp_filter};;{rho_filter}",
         )
-        if not path:
+        if not path or not self.isVisible() or self.wfn is None:
             return
         if self._worker is not None:
             self.context.show_status_message(
@@ -868,6 +882,7 @@ class EspDialog(QDialog):
         worker.succeeded.connect(self._on_cube_succeeded)
         worker.failed.connect(self._on_failed)
         worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(worker.deleteLater)
         self._show_progress(
             "Exporting ESP cube..."
             if kind == "esp"
@@ -894,6 +909,7 @@ class EspDialog(QDialog):
         self._cancel_worker()
         self.result = None
         if isinstance(state, dict):
+            was = self._updating_range
             self._updating_range = True
             try:
                 for key, spin in (
@@ -912,10 +928,22 @@ class EspDialog(QDialog):
                 if state.get("cmap") in view.COLORMAPS:
                     self.cmap_combo.setCurrentText(state["cmap"])
             finally:
-                self._updating_range = False
+                self._updating_range = was
         self.load_file(path, load_molecule=False)
 
+    def reject(self):
+        if self._closing:
+            super().reject()
+            return
+        self.close()
+        if self.isVisible():
+            super().reject()
+
     def closeEvent(self, event):
-        self._cancel_worker()
-        view.clear_all(self.context.plotter)
-        super().closeEvent(event)
+        self._closing = True
+        try:
+            self._cancel_worker()
+            view.clear_all(self.context.plotter)
+            super().closeEvent(event)
+        finally:
+            self._closing = False

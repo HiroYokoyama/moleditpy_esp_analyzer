@@ -41,6 +41,8 @@ def outer_surface(surface, coords):
     """The triangles of *surface* that are not enclosed inside an atom core."""
     import pyvista as pv
 
+    if surface.n_cells > 0 and not surface.is_all_triangles:
+        surface = surface.triangulate()
     parts = surface.connectivity()
     points = np.asarray(parts.points, dtype=float)
     keep = outside_cores(points, np.asarray(parts.point_data["RegionId"]), coords)

@@ -43,11 +43,20 @@ def _open_window(context, auto_load=False):
     from .gui import EspDialog, discard
 
     window = context.get_window(WINDOW_ID)
-    if window is None or not window.isVisible():
+    visible = False
+    if window is not None:
+        try:
+            visible = window.isVisible()
+        except RuntimeError:
+            window = None
+    if window is None or not visible:
         old, window = window, EspDialog(context, context.get_main_window())
         context.register_window(WINDOW_ID, window)
         if old is not None:
-            discard(old)
+            try:
+                discard(old)
+            except RuntimeError:
+                pass
     window.show()
     window.raise_()
     window.activateWindow()
