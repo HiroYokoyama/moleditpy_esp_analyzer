@@ -21,7 +21,12 @@ from esp_analyzer.surface import (
     find_surface_extrema,
     outside_cores,
 )
-from esp_analyzer.wavefunction import Wavefunction, WfnError, read_wfn
+from esp_analyzer.wavefunction import (
+    BOHR_TO_ANGSTROM,
+    Wavefunction,
+    WfnError,
+    read_wfn,
+)
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -607,7 +612,9 @@ def test_cube_ecp_edf_atom_charges_consistent(tmp_path):
     wfn = read_wfn(os.path.join(SAMPLES, "gaussian_hi_lanl2dz.wfx"))
     esp_cube = tmp_path / "hi_esp.cube"
     rho_cube = tmp_path / "hi_rho.cube"
-    assert export_gaussian_cube(str(esp_cube), wfn, spacing=1.0, padding=2.0, kind="esp")
+    assert export_gaussian_cube(
+        str(esp_cube), wfn, spacing=1.0, padding=2.0, kind="esp"
+    )
     assert export_gaussian_cube(
         str(rho_cube), wfn, spacing=1.0, padding=2.0, kind="density"
     )
@@ -788,3 +795,54 @@ def test_ecp_core_cavity_removed_at_high_isovalues_and_multi_molecule_kept():
     surf_c = build_density_surface(cubane, isovalue=0.065, spacing=0.25, padding=5.0)
     assert surf_c is not None
     assert len(np.unique(surf_c.connectivity().point_data["RegionId"])) == 2
+
+
+def test_small_negative_natural_occupations_accepted(tmp_path):
+    """A relaxed MP2 density has natural occupations just below zero; use them as is."""
+    from esp_analyzer.cube import export_gaussian_cube
+
+    wfn = _mp2_water()
+    validate_wavefunction(wfn)
+    assert wfn.occupations.min() == pytest.approx(-0.0004511, abs=1e-7)
+    potential = ElectrostaticPotential(wfn)
+    # Neutral only if the negative occupations are not clipped.
+    far = wfn.coords.mean(axis=0) + 400.0 * np.vstack([np.eye(3), -np.eye(3)])
+    assert abs(potential.evaluate(far).mean() * 400.0) < 1e-6
+    assert build_density_surface(wfn, spacing=0.5).n_open_edges == 0
+    for kind in ("esp", "density"):
+        out = tmp_path / f"{kind}.cube"
+        assert export_gaussian_cube(str(out), wfn, spacing=1.5, kind=kind)
+
+    wfn.occupations[-1] = -0.1001
+    with pytest.raises(WfnError, match="must not be negative"):
+        validate_wavefunction(wfn)
+
+
+def _mp2_water():
+    return read_wfn(os.path.join(SAMPLES, "gaussian_h2o_mp2.wfn"))
+
+
+def test_surface_that_leaves_the_grid_is_refused():
+    """A clipped surface has a wrong area and wrong statistics."""
+    wfn = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    with pytest.raises(ValueError, match="Increase the padding"):
+        build_density_surface(wfn, isovalue=0.001, spacing=0.25, padding=3.0)
+    assert build_density_surface(wfn, spacing=0.25, padding=4.0).n_open_edges == 0
+
+
+@pytest.mark.parametrize(
+    ("isovalue", "spacing", "padding"),
+    [(0.0001, 0.25, 6.0), (0.0002, 0.25, 6.0), (0.001, 0.6, 6.0)],
+)
+def test_unresolved_ecp_core_hole_leaves_no_surface(isovalue, spacing, padding):
+    """An ECP core hole of about one voxel must not add a piece at the nucleus."""
+    wfn = read_wfn(os.path.join(SAMPLES, "gaussian_hi_lanl2dz.wfx"))
+    wfn.core_centers = np.zeros(0, dtype=int)
+    wfn.core_exponents = np.zeros(0)
+    wfn.core_coefficients = np.zeros(0)
+    assert wfn.missing_cores() == [1]
+    surface = build_density_surface(wfn, isovalue, spacing, padding)
+    nearest = np.linalg.norm(
+        surface.points / BOHR_TO_ANGSTROM - wfn.coords[1], axis=1
+    ).min()
+    assert nearest > 3.0

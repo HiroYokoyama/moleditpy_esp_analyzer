@@ -124,6 +124,51 @@ def outer_surface(surface, coords, *, wfn=None, isovalue=None):
     return pv.PolyData(points[keep], np.hstack([sizes, triangles]))
 
 
+def _core_hole_radius(wfn, center, isovalue):
+    """Radius (Bohr) of the density hole that an ECP leaves around *center*, or None.
+
+    None if the density at the nucleus reaches *isovalue* or the hole is not closed.
+    """
+    axis = np.array([-1.0, 0.0, 1.0])
+    directions = np.stack(np.meshgrid(axis, axis, axis), axis=-1).reshape(-1, 3)
+    directions = directions[np.abs(directions).sum(axis=1) > 0]
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    radii = np.arange(0.0, 4.0, 0.02)
+    rays = center + radii[:, None, None] * directions
+    above = wfn.density(rays.reshape(-1, 3)).reshape(len(radii), -1) >= isovalue
+    if above[0].any() or not above.any(axis=0).all():
+        return None
+    return float(radii[above.argmax(axis=0)].max())
+
+
+def _fill_core_holes(rho, points, wfn, isovalue):
+    """Raise the density inside the holes of missing ECP cores to *isovalue*.
+
+    A hole of about one voxel yields a tiny closed piece that cannot be told from a
+    real surface afterwards, so it must not reach the contour filter.
+    """
+    for index in wfn.missing_cores():
+        center = wfn.coords[index]
+        radius = _core_hole_radius(wfn, center, isovalue)
+        if radius is None:
+            continue
+        apart = np.linalg.norm(points - center, axis=1)
+        low = np.flatnonzero((apart <= 1.5 * radius) & (rho < isovalue))
+        # Inside the hole, the density stays low all the way from the nucleus.
+        share = np.linspace(0.0, 1.0, 41)[:, None, None]
+        rays = center + share * (points[low] - center)
+        along = wfn.density(rays.reshape(-1, 3)).reshape(len(share), -1)
+        rho[low[(along < isovalue).all(axis=0)]] = 2.0 * isovalue
+
+
+def _reaches_edge(rho, dims, isovalue):
+    """Whether the region above *isovalue* touches a face of the grid."""
+    above = rho.reshape(tuple(dims)[::-1]) >= isovalue
+    return any(
+        above.take(side, axis=axis).any() for axis in range(3) for side in (0, -1)
+    )
+
+
 def build_density_surface(
     wfn, isovalue=0.001, spacing=0.25, padding=6.0, progress=None, stop=None
 ):
@@ -131,7 +176,8 @@ def build_density_surface(
 
     *isovalue* is in a.u. (e/Bohr^3); *spacing* and *padding* are in Bohr.
     Returns a PyVista PolyData mesh in Angstrom, or None if the isosurface is
-    empty or cancelled.
+    empty or cancelled. Raises ValueError if the isosurface does not fit in the grid,
+    because the statistics of an open surface are meaningless.
     """
     import pyvista as pv
 
@@ -170,6 +216,12 @@ def build_density_surface(
         if progress is not None and progress(end / total) is False:
             return None
 
+    if _reaches_edge(rho, dims, isovalue):
+        raise ValueError(
+            f"The rho = {isovalue:g} a.u. isosurface does not fit in the grid with a "
+            f"padding of {padding:g} Bohr. Increase the padding."
+        )
+    _fill_core_holes(rho, points_bohr, wfn, isovalue)
     grid.point_data["rho"] = rho
     surface = grid.contour([float(isovalue)], scalars="rho")
     if surface.n_points == 0:

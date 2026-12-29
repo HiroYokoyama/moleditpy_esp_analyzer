@@ -9,7 +9,7 @@ import os
 import threading
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -42,6 +42,7 @@ from .surface import (
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
+_SAME_ATOM = 0.01  # Angstrom
 
 
 def dropped_file(event):
@@ -57,6 +58,15 @@ def discard(window):
     """Delete a closed window, unless a modal dialog is still active."""
     if QApplication.activeModalWidget() is None:
         window.deleteLater()
+
+
+def file_stamp(path):
+    """Modification time and size of *path*, or None if it cannot be read."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
 
 
 def shortened(name, length=50):
@@ -136,6 +146,28 @@ def share_molecule(context, mol):
     if host is not None:
         host.is_xyz_derived = True
     context.current_molecule = mol
+
+
+def same_geometry(first, second):
+    """Whether two RDKit molecules have the same elements at the same positions."""
+    if first is None or second is None:
+        return False
+    if first.GetNumAtoms() != second.GetNumAtoms():
+        return False
+    if first.GetNumConformers() == 0 or second.GetNumConformers() == 0:
+        return False
+    if [a.GetAtomicNum() for a in first.GetAtoms()] != [
+        a.GetAtomicNum() for a in second.GetAtoms()
+    ]:
+        return False
+    return bool(
+        np.allclose(
+            first.GetConformer().GetPositions(),
+            second.GetConformer().GetPositions(),
+            rtol=0.0,
+            atol=_SAME_ATOM,
+        )
+    )
 
 
 class EspWorker(QThread):
@@ -346,12 +378,17 @@ class EspDialog(QDialog):
         self.path = ""
         self.result = None
         self.opening = False
+        self._molecule = None
+        self._stamp = None
         self._worker = None
         self._progress = None
         self._updating_range = False
         self._in_file_dialog = False
         self._closing = False
         self._last_scale = 1.0
+        self.timer = QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self.follow_host)
 
         self.setWindowTitle(f"{PLUGIN_NAME} (v{PLUGIN_VERSION})")
         self.setAcceptDrops(True)
@@ -529,7 +566,11 @@ class EspDialog(QDialog):
             self.load_file(path)
 
     def load_file(self, path, load_molecule=True):
-        """Read a .wfn/.wfx file and display its molecule in MoleditPy."""
+        """Read a .wfn/.wfx file and display its molecule in MoleditPy.
+
+        Without *load_molecule* the file must belong to the molecule already shown.
+        """
+        stamp = file_stamp(path)  # before reading, to notice a write meanwhile
         try:
             wfn = read_wfn(path)
             validate_wavefunction(wfn)
@@ -546,9 +587,22 @@ class EspDialog(QDialog):
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return False
 
+        molecule = build_molecule(wfn)
+        shown = same_geometry(molecule, self.context.current_molecule)
+        if not shown:
+            if not load_molecule:
+                self.context.show_status_message(
+                    f"ESP Analyzer: {os.path.basename(path)} does not match the "
+                    "molecule of the project."
+                )
+                return False
+            if not self._prepare_host_for_new_file():
+                return False
         self._cancel_worker()
         view.clear_all(self.context.plotter)
         self.wfn = wfn
+        self._molecule = molecule
+        self._stamp = stamp
         self.path = path
         self.result = None
         self.calculate_button.setEnabled(True)
@@ -562,19 +616,99 @@ class EspDialog(QDialog):
         self.file_label.setText(shortened(os.path.basename(path)))
 
         if load_molecule:
-            self._show_molecule(wfn)
+            self._show_molecule(shown)
+        self.timer.start()
         return True
 
-    def _show_molecule(self, wfn):
+    def _prepare_host_for_new_file(self):
+        """Offer to save the open document, then clear it; False if the user cancels."""
+        host = self.context.get_main_window()
+        if host is None:
+            return True
+        if not host.state_manager.check_unsaved_changes():
+            return False
+        self._cancel_worker()
         self.opening = True
         try:
-            mol = build_molecule(wfn)
-            share_molecule(self.context, mol)
+            host.edit_actions_manager.clear_all(skip_check=True)
+        finally:
+            self.opening = False
+        return True
+
+    def _show_molecule(self, shown):
+        from rdkit import Chem
+
+        self.opening = True
+        try:
+            if shown:  # keep the molecule of the document, with its bond orders
+                mol = self.context.current_molecule
+            else:
+                mol = Chem.Mol(self._molecule)
+                share_molecule(self.context, mol)
             self.context.draw_molecule_3d(mol)
             self.context.enter_3d_viewer_mode()
             self.context.reset_3d_camera()
         finally:
             self.opening = False
+
+    def is_shown(self):
+        """Whether MoleditPy still shows the molecule of the loaded file."""
+        return self.wfn is not None and same_geometry(
+            self._molecule, self.context.current_molecule
+        )
+
+    def follow_host(self):
+        """Drop the results of a replaced molecule; restore a cleared overlay."""
+        if self.wfn is None:
+            self.timer.stop()
+            return
+        if not self.is_shown():
+            self._forget_file("Another molecule is shown; ESP results cleared.")
+        elif self._overlay_is_missing():
+            self._redraw()
+
+    def _forget_file(self, reason):
+        """Drop the wavefunction and everything calculated from it."""
+        self.timer.stop()
+        self._cancel_worker()
+        view.clear_all(self.context.plotter)
+        self.wfn = None
+        self.path = ""
+        self.result = None
+        self._molecule = None
+        self._stamp = None
+        self.calculate_button.setEnabled(False)
+        self._sync_export_buttons()
+        self.table.setRowCount(0)
+        self.file_label.setText("No wavefunction file loaded.")
+        self.summary_label.setText(reason)
+
+    def _reload_if_rewritten(self):
+        """Read the file again if it changed on disk; False if that failed."""
+        stamp = file_stamp(self.path)
+        if stamp is None or stamp == self._stamp:
+            return True
+        name = os.path.basename(self.path)
+        if not self.load_file(self.path):
+            self._forget_file(f"{name} changed on disk and was not read again.")
+            return False
+        self.context.show_status_message(
+            f"ESP Analyzer: {name} changed on disk and was read again."
+        )
+        return True
+
+    def _overlay_is_missing(self):
+        """Whether MoleditPy removed actors that should be shown, by redrawing."""
+        if self.result is None or self.context.plotter is None:
+            return False
+        wanted = []
+        if self.show_surface_check.isChecked():
+            wanted.append(view.ACTOR_SURFACE)
+        if self.show_extrema_check.isChecked():
+            kinds = {item["kind"] for item in self.result["extrema"]}
+            wanted += [view.ACTOR_MAXIMA] if "Max" in kinds else []
+            wanted += [view.ACTOR_MINIMA] if "Min" in kinds else []
+        return any(name not in self.context.plotter.actors for name in wanted)
 
     def _result_is_stale(self):
         """Whether the shown result was computed with other parameters."""
@@ -618,7 +752,7 @@ class EspDialog(QDialog):
 
     def calculate(self):
         """Start background ESP calculation."""
-        if self.wfn is None:
+        if self.wfn is None or not self._reload_if_rewritten():
             return
         self._cancel_worker()
         isovalue = self.isovalue_spin.value()
@@ -824,6 +958,8 @@ class EspDialog(QDialog):
     def _redraw(self):
         if self._updating_range or self.result is None or self.context.plotter is None:
             return
+        if not self.is_shown():
+            return
         plotter = self.context.plotter
         if self.show_surface_check.isChecked():
             values = self.result["values_au"] * self._scale()
@@ -917,6 +1053,8 @@ class EspDialog(QDialog):
                 "available when it finishes."
             )
             return
+        if not self._reload_if_rewritten():
+            return
         wfn = self.wfn
         source_path = self.path
         default_dir = os.path.dirname(source_path) if source_path else ""
@@ -972,7 +1110,7 @@ class EspDialog(QDialog):
 
     def state_for_project(self):
         """Serializable state for MoleditPy project files."""
-        if not self.isVisible() or not self.path:
+        if not self.isVisible() or not self.path or not self.is_shown():
             return {}
         return {
             "wfn": self.path,
@@ -1027,6 +1165,7 @@ class EspDialog(QDialog):
     def closeEvent(self, event):
         self._closing = True
         try:
+            self.timer.stop()
             self._cancel_worker()
             try:
                 view.clear_all(self.context.plotter)

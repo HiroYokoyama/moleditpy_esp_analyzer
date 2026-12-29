@@ -673,3 +673,137 @@ def test_export_reentrancy_and_stale_during_file_dialog(context, tmp_path, monke
     assert not cube_out.exists()
     assert window._worker is None
     window.close()
+
+
+def _calculated_water(context):
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    window.spacing_spin.setValue(0.45)
+    window.padding_spin.setValue(4.0)
+    window.calculate()
+    window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+    assert view.ACTOR_SURFACE in context.plotter.actors
+    return window
+
+
+def _benzene():
+    from esp_analyzer.gui import build_molecule
+    from esp_analyzer.wavefunction import read_wfn
+
+    return build_molecule(read_wfn(os.path.join(SAMPLES, "benzene.wfn")))
+
+
+def test_overlay_returns_after_host_redraw(context):
+    """MoleditPy clears the 3D view when, for example, the style changes."""
+    window = _calculated_water(context)
+    context.draw_molecule_3d(context.current_molecule)
+    assert view.ACTOR_SURFACE not in context.plotter.actors
+    assert window.timer.isActive()
+    window.follow_host()
+    assert {view.ACTOR_SURFACE, view.ACTOR_MAXIMA, view.ACTOR_MINIMA} <= set(
+        context.plotter.actors
+    )
+    renders = context.plotter.renders
+    window.follow_host()
+    assert context.plotter.renders == renders
+    window.close()
+    assert not window.timer.isActive()
+
+
+def test_results_dropped_when_another_molecule_is_shown(context):
+    window = _calculated_water(context)
+    context.current_molecule = _benzene()
+    context.draw_molecule_3d(context.current_molecule)
+    window.opacity_spin.setValue(0.5)
+    assert view.ACTOR_SURFACE not in context.plotter.actors
+    assert context.save() == {}
+    window.follow_host()
+    assert window.result is None
+    assert window.wfn is None
+    assert window.table.rowCount() == 0
+    assert not window.calculate_button.isEnabled()
+    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
+
+
+def test_restore_refuses_file_of_another_molecule(context):
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    context.current_molecule = project = _benzene()
+    assert window.restore(os.path.join(SAMPLES, "h2o_631gd.wfn"), {}) is False
+    assert window.wfn is None
+    assert "does not match" in context.messages[-1]
+    assert window.restore(os.path.join(SAMPLES, "benzene.wfn"), {}) is True
+    assert context.current_molecule is project
+
+
+def test_loading_a_file_asks_about_unsaved_changes(context, monkeypatch):
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    host = MagicMock(is_xyz_derived=False)
+    monkeypatch.setattr(context, "get_main_window", lambda: host)
+    host.edit_actions_manager.clear_all.side_effect = lambda **_kw: [
+        reset() for reset in context.resets
+    ]
+    context.current_molecule = drawn = _benzene()
+
+    host.state_manager.check_unsaved_changes.return_value = False
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn")) is False
+    assert context.current_molecule is drawn
+    host.edit_actions_manager.clear_all.assert_not_called()
+
+    # The file of the molecule already shown replaces nothing, so nothing is asked.
+    host.state_manager.check_unsaved_changes.reset_mock()
+    assert window.load_file(os.path.join(SAMPLES, "benzene.wfn"))
+    host.state_manager.check_unsaved_changes.assert_not_called()
+    assert context.current_molecule is drawn
+
+    host.state_manager.check_unsaved_changes.return_value = True
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    host.edit_actions_manager.clear_all.assert_called_once_with(skip_check=True)
+    assert window.isVisible()
+    assert context.current_molecule.GetNumAtoms() == 3
+
+
+def test_rewritten_file_is_read_again(context, tmp_path, monkeypatch):
+    """A new calculation must not use the old content of a rewritten file."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    with open(os.path.join(SAMPLES, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        text = handle.read()
+    path = tmp_path / "water.wfn"
+    path.write_text(text, encoding="utf-8")
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    assert window.load_file(str(path))
+    window.spacing_spin.setValue(0.8)
+    first = window.wfn
+
+    def calculate():
+        window.calculate()
+        window._worker.wait(30_000)
+        QCoreApplication.processEvents()
+
+    calculate()
+    assert window.wfn is first
+
+    path.write_text("rewritten " + text, encoding="utf-8")
+    calculate()
+    assert window.wfn is not first
+    assert window.wfn.title.startswith("rewritten")
+    assert window.result is not None
+    assert any("read again" in message for message in context.messages)
+
+    # Cube export recomputes from the wavefunction, so it has to notice as well.
+    second = window.wfn
+    path.write_text("again " + text, encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_kw: ("", ""))
+    window.export_cube()
+    assert window.wfn is not second
+
+    # An unreadable new content leaves no result of the old one.
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: None)
+    path.write_text("not a wavefunction", encoding="utf-8")
+    window.calculate()
+    assert window._worker is None
+    assert window.wfn is None
+    assert window.result is None
+    assert not window.export_button.isEnabled()
