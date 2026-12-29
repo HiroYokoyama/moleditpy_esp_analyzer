@@ -459,3 +459,35 @@ def test_worker_delete_later_and_single_redraw_render(context, tmp_path, monkeyp
     assert window.units_combo.currentText() == "kcal/mol"
     assert window.cmap_combo.currentText() == "viridis"
     window.close()
+
+
+def test_state_for_project_empty_when_closed_and_close_survives_dead_plotter(context):
+    window = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    wfn_path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    assert window.load_file(wfn_path)
+    # Visible dialog saves project state
+    assert window.state_for_project().get("wfn") == wfn_path
+    assert context.save().get("wfn") == wfn_path
+
+    # Closing the dialog clears zombie project state
+    window.close()
+    assert window.state_for_project() == {}
+    assert context.save() == {}
+
+    # Closing when the plotter has already been torn down does not raise RuntimeError
+    window2 = context.menus["Analysis/Wavefunction/ESP Analyzer..."]()
+    assert window2.load_file(wfn_path)
+
+    class DeadPlotter:
+        def remove_actor(self, *_a, **_kw):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+        def remove_scalar_bar(self, *_a, **_kw):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+        def render(self):
+            raise RuntimeError("Internal C++ object already deleted.")
+
+    context.plotter = DeadPlotter()
+    window2.close()
+    assert not window2.isVisible()

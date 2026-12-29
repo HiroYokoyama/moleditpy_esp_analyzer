@@ -892,7 +892,7 @@ class EspDialog(QDialog):
 
     def state_for_project(self):
         """Serializable state for MoleditPy project files."""
-        if not self.path:
+        if not self.isVisible() or not self.path:
             return {}
         return {
             "wfn": self.path,
@@ -943,7 +943,10 @@ class EspDialog(QDialog):
         self._closing = True
         try:
             self._cancel_worker()
-            view.clear_all(self.context.plotter)
+            try:
+                view.clear_all(self.context.plotter)
+            except RuntimeError:
+                _LOG.debug("ESP Analyzer: plotter already torn down on close")
             super().closeEvent(event)
         finally:
             self._closing = False
