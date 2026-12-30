@@ -932,3 +932,43 @@ def test_vertices_lie_on_the_isosurface():
         mesh = build_density_surface(wfn, isovalue=0.001, spacing=0.3)
         rho = wfn.density(np.asarray(mesh.points, dtype=float) / BOHR_TO_ANGSTROM)
         assert np.allclose(rho, 0.001, rtol=1e-4), name
+
+
+def test_one_minimum_at_the_oxygen_of_water():
+    """Vertices off the isosurface split the flat minimum at default settings."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.surface import find_surface_extrema
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    for name, spacing in (("gaussian_h2o_mp2.wfn", 0.25), ("h2o_631gd.wfn", 0.30)):
+        wfn = read_wfn(os.path.join(SAMPLES, name))
+        mesh = build_density_surface(wfn, isovalue=0.001, spacing=spacing)
+        points = np.asarray(mesh.points, dtype=float) / BOHR_TO_ANGSTROM
+        values = ElectrostaticPotential(wfn).evaluate(points)
+        found = find_surface_extrema(mesh, values, wfn=wfn)
+        assert [e["kind"] for e in found].count("Min") == 1, name
+
+
+@pytest.mark.parametrize(
+    "name, area, v_min, v_max, pi",
+    [
+        ("h2o_631gd.wfn", 42.3128, -0.066780, 0.079217, 0.041441),
+        ("water_dimer.wfn", 78.0737, -0.074198, 0.088864, 0.037152),
+        ("gaussian_hi_lanl2dz.wfx", 76.3739, -0.013669, 0.034725, 0.013855),
+    ],
+)
+def test_surface_agrees_with_multiwfn(name, area, v_min, v_max, pi):
+    """Printed by Multiwfn 3.8(dev), main function 12, rho = 0.001, spacing 0.25 Bohr."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    wfn = read_wfn(os.path.join(SAMPLES, name))
+    mesh = build_density_surface(wfn, isovalue=0.001, spacing=0.25)
+    points = np.asarray(mesh.points, dtype=float) / BOHR_TO_ANGSTROM
+    stats = compute_surface_statistics(
+        mesh, ElectrostaticPotential(wfn).evaluate(points)
+    )
+    assert stats["area_ang2"] == pytest.approx(area, rel=5e-4)
+    assert stats["v_min_au"] == pytest.approx(v_min, abs=6e-5)
+    assert stats["v_max_au"] == pytest.approx(v_max, abs=6e-5)
+    assert stats["pi_au"] == pytest.approx(pi, rel=1e-3)
