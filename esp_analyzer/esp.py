@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 
 import numpy as np
 
@@ -334,9 +335,20 @@ class ElectrostaticPotential:
             for order, found in groups.items()
         }
 
+    @staticmethod
+    def _step(order, count):
+        """Hermite centres of one task for *count* points."""
+        return max(1, _BLOCK // max(1, count) // (1 + order // 3))
+
+    def _task_count(self, count):
+        return sum(
+            math.ceil(len(exps) / self._step(order, count))
+            for order, (exps, _centres, _coeffs) in self._groups.items()
+        )
+
     def _tasks(self, count):
         for order, (exps, centres, coeffs) in self._groups.items():
-            step = max(1, _BLOCK // max(1, count) // (1 + order // 3))
+            step = self._step(order, count)
             for i in range(0, len(exps), step):
                 part = slice(i, i + step)
                 yield order, exps[part], centres[part], coeffs[part]
@@ -392,24 +404,22 @@ class ElectrostaticPotential:
                         self.charges[nonzero] / distance
                     ).sum(axis=1)
         chunks = [slice(i, i + 2000) for i in range(0, len(points), 2000)]
-        jobs = [
+        total = sum(self._task_count(len(points[chunk])) for chunk in chunks)
+        # Made on demand: a fine cube has tens of millions of them.
+        jobs = (
             (chunk, task)
             for chunk in chunks
             for task in self._tasks(len(points[chunk]))
-        ]
-        if not jobs:
-            return potential
+        )
+        done = 0
         with ThreadPoolExecutor(max(1, workers)) as pool:
-            for start in range(0, len(jobs), 8 * max(1, workers)):
-                batch = jobs[start : start + 8 * max(1, workers)]
+            while batch := list(islice(jobs, 8 * max(1, workers))):
                 parts = pool.map(
                     lambda job: self._electronic(points[job[0]], *job[1]), batch
                 )
                 for (chunk, _task), part in zip(batch, parts):
                     potential[chunk] -= part
-                if (
-                    progress is not None
-                    and progress((start + len(batch)) / len(jobs)) is False
-                ):
+                done += len(batch)
+                if progress is not None and progress(done / total) is False:
                     return None
         return potential

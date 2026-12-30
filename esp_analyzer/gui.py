@@ -1120,6 +1120,11 @@ class EspDialog(QDialog):
             "units": self.units_combo.currentText(),
             "cmap": self.cmap_combo.currentText(),
             "opacity": self.opacity_spin.value(),
+            "range": self.range_combo.currentText(),
+            "range_min": self.min_spin.value(),
+            "range_max": self.max_spin.value(),
+            "show_surface": self.show_surface_check.isChecked(),
+            "show_extrema": self.show_extrema_check.isChecked(),
         }
 
     def restore(self, path, state):
@@ -1130,11 +1135,24 @@ class EspDialog(QDialog):
             was = self._updating_range
             self._updating_range = True
             try:
+                # Units and mode first: they set the decimals and enable the limits.
+                if state.get("units") in ("a.u.", "kcal/mol"):
+                    self.units_combo.setCurrentText(state["units"])
+                if state.get("range") in ("Symmetric", "Min-Max", "Manual"):
+                    self.range_combo.setCurrentText(state["range"])
+                for key, check in (
+                    ("show_surface", self.show_surface_check),
+                    ("show_extrema", self.show_extrema_check),
+                ):
+                    if isinstance(state.get(key), bool):
+                        check.setChecked(state[key])
                 for key, spin in (
                     ("isovalue", self.isovalue_spin),
                     ("spacing", self.spacing_spin),
                     ("padding", self.padding_spin),
                     ("opacity", self.opacity_spin),
+                    ("range_min", self.min_spin),
+                    ("range_max", self.max_spin),
                 ):
                     if key in state:
                         raw = state[key]
@@ -1146,8 +1164,6 @@ class EspDialog(QDialog):
                             continue
                         if math.isfinite(val):
                             spin.setValue(val)
-                if state.get("units") in ("a.u.", "kcal/mol"):
-                    self.units_combo.setCurrentText(state["units"])
                 if state.get("cmap") in view.COLORMAPS:
                     self.cmap_combo.setCurrentText(state["cmap"])
             finally:
