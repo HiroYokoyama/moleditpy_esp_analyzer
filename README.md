@@ -34,4 +34,10 @@ LGPL-3.0-or-later. See [LICENSE](LICENSE), [COPYING](COPYING), and [LICENSING.md
 
 ## Verification
 
-See [tests/README.md](tests/README.md) for test data and independent numerical verification against Multiwfn.
+Compared with Multiwfn 3.8(dev), update of 8 December 2024, on the same wavefunctions (ORCA,
+Gaussian, PySCF, GAMESS): closed and open shells, cations, anions, MP2, ECPs and nine metal
+complexes. V(r) agrees to 5 × 10⁻⁷ a.u. at single points (HI with EDF core density: 4 × 10⁻⁵ a.u.
+on the surface, because Multiwfn leaves EDF out of V). On the ρ = 0.001 a.u. surface at the same grid
+spacing, the area agrees to 0.05 %, V_min and V_max to 2 × 10⁻⁴ a.u., Π to 0.2 %, σ²_tot to 1.1 %, V̄_S⁺
+and V̄_S⁻ to 2.3 %, and ν to 0.007. Published potentials at the halogen atoms of 15 small
+molecules (M06-2X/6-311G(d)) are reproduced within 0.7 kcal/mol. Tables, reasons and what was not compared: [tests/README.md](tests/README.md).
