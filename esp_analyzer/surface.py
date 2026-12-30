@@ -11,6 +11,9 @@ from .wavefunction import BOHR_TO_ANGSTROM
 #: Conversion factor from Hartree/e (a.u.) to kcal/mol.
 HARTREE_TO_KCAL = 627.5094740631
 
+#: Largest radius (Bohr) searched for the density hole of a missing ECP core.
+_HOLE_REACH = 4.0
+
 #: Upper bound on grid points, rejected before any allocation. The grid itself keeps
 #: one float64 per point; the coordinates are made in blocks.
 MAX_GRID_POINTS = 32_000_000
@@ -54,13 +57,33 @@ def _outward_gradient_flux(points, faces, wfn):
     return float(np.einsum("ij,ij->i", grad, normals).sum())
 
 
+def _is_core_hole(piece, center, wfn, isovalue):
+    """Whether *piece* (Angstrom) bounds the density hole of the ECP core at *center*.
+
+    The density then stays below *isovalue* all the way from the nucleus. The inner wall
+    of a cage round an ion lies beyond the electron shell of the ion, or far away.
+    """
+    apart = np.linalg.norm(piece - center, axis=1) / BOHR_TO_ANGSTROM
+    if apart.max() > _HOLE_REACH:
+        return False
+    if isovalue is None:
+        return True
+    some = piece[:: max(1, len(piece) // 50)]
+    share = np.linspace(0.0, 0.8, 17)[
+        :, None, None
+    ]  # vertices are not on the hole's edge
+    rays = (center + share * (some - center)).reshape(-1, 3) / BOHR_TO_ANGSTROM
+    return bool((wfn.density(rays) < isovalue).all())
+
+
 def outside_cores(points, region, coords, *, wfn=None, isovalue=None, faces=None):
     """Mask of *points* excluding enclosed cavities inside an ECP atom core.
 
     *points* and *coords* are in Angstrom; *region* labels connected pieces.
     When *wfn* is provided, only enclosed components that surround a
     ``wfn.missing_cores()`` nucleus (with ``rho < isovalue`` when given) and
-    exhibit an outward density gradient (low-density interior) are removed.
+    exhibit an outward density gradient (low-density interior) are removed, and only if
+    nothing but the hole of that core lies between the nucleus and the component.
     Without *wfn*, any component strictly enclosed by another component's
     bounding box and containing a nuclear coordinate is treated as a core shell.
     """
@@ -102,6 +125,11 @@ def outside_cores(points, region, coords, *, wfn=None, isovalue=None, faces=None
         if not inside_mask.any():
             continue
         if wfn is not None:
+            if not any(
+                _is_core_hole(piece, center, wfn, isovalue)
+                for center in target_centers[inside_mask]
+            ):
+                continue
             label = labels[k]
             flux = None
             if face_arr is not None:
@@ -145,19 +173,22 @@ def outer_surface(surface, coords, *, wfn=None, isovalue=None):
 
 
 def _core_hole_radius(wfn, center, isovalue):
-    """Radius (Bohr) of the density hole that an ECP leaves around *center*, or None.
+    """Radius (Bohr) of the density hole that an ECP leaves around *center*.
 
-    None if the density at the nucleus reaches *isovalue* or the hole is not closed.
+    None if the density at the nucleus reaches *isovalue*; infinite if the hole is open:
+    the file then holds no electrons that would put the surface around this atom.
     """
     axis = np.array([-1.0, 0.0, 1.0])
     directions = np.stack(np.meshgrid(axis, axis, axis), axis=-1).reshape(-1, 3)
     directions = directions[np.abs(directions).sum(axis=1) > 0]
     directions /= np.linalg.norm(directions, axis=1)[:, None]
-    radii = np.arange(0.0, 4.0, 0.02)
+    radii = np.arange(0.0, _HOLE_REACH, 0.02)
     rays = center + radii[:, None, None] * directions
     above = wfn.density(rays.reshape(-1, 3)).reshape(len(radii), -1) >= isovalue
-    if above[0].any() or not above.any(axis=0).all():
+    if above[0].any():
         return None
+    if not above.any(axis=0).all():
+        return math.inf
     return float(radii[above.argmax(axis=0)].max())
 
 
@@ -166,12 +197,17 @@ def _fill_core_holes(rho, low, spacing, shape, wfn, isovalue):
 
     A hole of about one voxel yields a tiny closed piece that cannot be told from a
     real surface afterwards, so it must not reach the contour filter. *rho* is in
-    Fortran order.
+    Fortran order. Returns the indices of the atoms whose hole is open: the surface does
+    not enclose them.
     """
+    bare = []
     for index in wfn.missing_cores():
         center = wfn.coords[index]
         radius = _core_hole_radius(wfn, center, isovalue)
         if radius is None:
+            continue
+        if math.isinf(radius):
+            bare.append(index)
             continue
         reach = 1.5 * radius
         first = np.floor((center - reach - low) / spacing).astype(int)
@@ -188,6 +224,7 @@ def _fill_core_holes(rho, low, spacing, shape, wfn, isovalue):
         rays = center + share * (points - center)
         along = wfn.density(rays.reshape(-1, 3)).reshape(len(share), -1)
         rho[near[(along < isovalue).all(axis=0)]] = 2.0 * isovalue
+    return bare
 
 
 def _reaches_edge(rho, dims, isovalue):
@@ -198,15 +235,23 @@ def _reaches_edge(rho, dims, isovalue):
     )
 
 
-def _onto_isosurface(points, wfn, isovalue, spacing):
+def _onto_isosurface(points, wfn, isovalue, spacing, stop=None):
     """Move the vertices of the contour (Bohr) onto the isosurface.
 
     The contour filter interpolates linearly between grid points, but the density decays
     exponentially: at a spacing of 0.25 Bohr the vertices lie up to 6 % below the
     isovalue, unevenly, which shifts the ESP and splits its flat extrema. Two Newton
     steps on ln(rho) along the gradient remove that. A vertex that would leave its voxel
-    is not moved.
+    is not moved. Raises InterruptedError as soon as *stop* returns True.
     """
+    size = max(1000, 1_500_000 // max(1, len(wfn.exponents)))
+    if len(points) > size:  # in blocks, so that Cancel is obeyed
+        blocks = [points[i : i + size] for i in range(0, len(points), size)]
+        return np.concatenate(
+            [_onto_isosurface(b, wfn, isovalue, spacing, stop) for b in blocks]
+        )
+    if stop is not None and stop():
+        raise InterruptedError("stopped by the user")
     moved = points.copy()
     for _ in range(2):
         rho, gradient = wfn.gradient(moved)
@@ -227,7 +272,8 @@ def build_density_surface(
 
     *isovalue* is in a.u. (e/Bohr^3); *spacing* and *padding* are in Bohr.
     Returns a PyVista PolyData mesh in Angstrom, or None if the isosurface is
-    empty or cancelled. Raises ValueError if the isosurface does not fit in the grid,
+    empty or cancelled. Its field data "bare_atoms" lists the ECP atoms that keep too few
+    electrons in the file to lie inside the surface. Raises ValueError if the isosurface does not fit in the grid,
     because the statistics of an open surface are meaningless.
     """
     import pyvista as pv
@@ -271,7 +317,7 @@ def build_density_surface(
             f"The rho = {isovalue:g} a.u. isosurface does not fit in the grid with a "
             f"padding of {padding:g} Bohr. Increase the padding."
         )
-    _fill_core_holes(rho, low, spacing, dims, wfn, isovalue)
+    bare = _fill_core_holes(rho, low, spacing, dims, wfn, isovalue)
     grid.point_data["rho"] = rho
     surface = grid.contour([float(isovalue)], scalars="rho")
     if surface.n_points == 0:
@@ -288,8 +334,10 @@ def build_density_surface(
         raise InterruptedError("stopped by the user")
     vertices = np.asarray(surface.points, dtype=float) / BOHR_TO_ANGSTROM
     surface.points = (
-        _onto_isosurface(vertices, wfn, isovalue, spacing) * BOHR_TO_ANGSTROM
+        _onto_isosurface(vertices, wfn, isovalue, spacing, stop) * BOHR_TO_ANGSTROM
     )
+    if bare:
+        surface.field_data["bare_atoms"] = np.array(bare)
     return surface
 
 

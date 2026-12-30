@@ -13,6 +13,7 @@ pytest.importorskip("rdkit")
 pv = pytest.importorskip("pyvista")
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtWidgets import QWidget
 
 import esp_analyzer as plugin
 from esp_analyzer import view
@@ -89,6 +90,9 @@ class FakeContext:
 
     def get_current_file(self):
         return self.project
+
+    def set_current_file(self, path):
+        self.project = path
 
     def show_status_message(self, message, timeout=3000):
         self.messages.append(message)
@@ -719,20 +723,42 @@ def test_overlay_returns_after_host_redraw(context):
     assert not window.timer.isActive()
 
 
-def test_results_dropped_when_another_molecule_is_shown(context):
+def _moved(mol, shift):
+    """Copy of *mol* with its last atom moved by *shift* Angstrom."""
+    from rdkit import Chem
+
+    mol = Chem.Mol(mol)
+    conformer = mol.GetConformer()
+    last = mol.GetNumAtoms() - 1
+    position = conformer.GetAtomPosition(last)
+    position.x += shift
+    conformer.SetAtomPosition(last, position)
+    return mol
+
+
+@pytest.mark.parametrize("change", ["atom moved", "other molecule"])
+def test_result_is_hidden_while_the_molecule_differs(context, change):
     window = _calculated_water(context)
-    context.current_molecule = _benzene()
-    context.draw_molecule_3d(context.current_molecule)
+    result, original = window.result, context.current_molecule
+    changed = _benzene() if change == "other molecule" else _moved(original, 0.3)
+    context.current_molecule = changed
+    context.draw_molecule_3d(changed)
     window.opacity_spin.setValue(0.5)
     assert view.ACTOR_SURFACE not in context.plotter.actors
     assert context.save() == {}
     window.follow_host()
-    assert window.result is None
-    assert window.wfn is None
-    assert window.table.rowCount() == 0
+    assert "Hidden" in window.summary_label.text()
+    assert view.ACTOR_SURFACE not in context.plotter.actors
     assert not window.calculate_button.isEnabled()
-    assert not window.export_button.isEnabled()
     assert not window.export_cube_button.isEnabled()
+
+    context.current_molecule = original  # Undo
+    context.draw_molecule_3d(original)
+    window.follow_host()
+    assert window.result is result
+    assert view.ACTOR_SURFACE in context.plotter.actors
+    assert "Hidden" not in window.summary_label.text()
+    assert window.calculate_button.isEnabled()
 
 
 def test_restore_refuses_file_of_another_molecule(context):
@@ -906,3 +932,375 @@ def test_cancelled_cube_worker_keeps_the_old_file(qapp, tmp_path, kind):
     assert _cancel_midway(worker, "Exporting") == []
     assert path.read_text(encoding="utf-8") == "old"
     assert [p.name for p in tmp_path.iterdir()] == ["old.cube"]
+
+
+MENU = "Analysis/Wavefunction/ESP Analyzer..."
+
+
+def _two_files(tmp_path):
+    """Two wavefunction files with the same nuclei."""
+    with open(os.path.join(SAMPLES, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        text = handle.read()
+    paths = [str(tmp_path / name) for name in ("neutral.wfn", "other.wfn")]
+    for path in paths:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    return paths
+
+
+def _calculate(window, spacing=0.45, padding=4.0):
+    window.spacing_spin.setValue(spacing)
+    window.padding_spin.setValue(padding)
+    window.calculate()
+    assert window._worker.wait(30_000)
+    QCoreApplication.processEvents()
+    assert window.result is not None
+
+
+def test_newer_file_with_the_same_nuclei(context, tmp_path):
+    """Its document must not show the surface of the old file; the menu loads it."""
+    first, second = _two_files(tmp_path)
+    window = context.menus[MENU]()
+    assert window.load_file(first)
+    assert context.get_current_file() == first
+    _calculate(window)
+    result = window.result
+
+    context.project = str(tmp_path / "work.pmeprj")  # saved as a project
+    window.follow_host()
+    assert view.ACTOR_SURFACE in context.plotter.actors
+    assert context.save()["wfn"] == first
+
+    context.project = second
+    window.follow_host()
+    assert view.ACTOR_SURFACE not in context.plotter.actors
+    assert "belongs to neutral.wfn, but other.wfn is open" in (
+        window.summary_label.text()
+    )
+    assert window.result is result
+    assert context.save() == {}
+    assert not window.calculate_button.isEnabled()
+
+    context.project = str(tmp_path / "work.pmeprj")  # still the document of other.wfn
+    window.follow_host()
+    assert view.ACTOR_SURFACE not in context.plotter.actors
+
+    assert context.menus[MENU]() is window
+    assert window.path == second
+    assert window.result is None
+    assert "Hidden" not in window.summary_label.text()
+
+
+def test_file_opened_in_the_window_names_the_document(context, tmp_path):
+    first, second = _two_files(tmp_path)
+    context.project = first
+    window = context.menus[MENU]()
+    assert window.path == first
+    assert window.load_file(second)  # the Open button
+    assert context.get_current_file() == second
+    window.follow_host()
+    assert "Hidden" not in window.summary_label.text()
+    context.menus[MENU]()
+    assert window.path == second
+
+    context.project = project = str(tmp_path / "work.pmeprj")
+    assert window.load_file(first)
+    assert context.get_current_file() == project
+
+
+class HostStandIn(QWidget):
+    """The undo history and state of the real MoleditPy, on a minimal window."""
+
+    def __init__(self, context, qapp):
+        from moleditpy.core.molecular_data import MolecularData
+        from moleditpy.ui.app_state import StateManager
+        from moleditpy.ui.edit_actions_logic import EditActionsManager
+
+        super().__init__()
+        self.__dict__["_parts"] = MagicMock()
+        self.is_restoring_state = False
+        self.initialization_complete = True
+        self.context = context
+        self.state_manager = StateManager(self)
+        self.state_manager.data = MolecularData()
+        self.edit_actions_manager = EditActionsManager(self)
+        self.is_xyz_derived = False
+        self.view_3d_manager = MagicMock()
+        self.view_3d_manager.atom_positions_3d = None
+        self.view_3d_manager.current_mol = None
+        self.edit_3d_manager = MagicMock(constraints_3d=[])
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["_parts"], name)
+
+    def set_has_unsaved_changes(self, value):
+        self.state_manager.has_unsaved_changes = value
+
+
+@pytest.fixture
+def host(context, qapp, monkeypatch):
+    from pathlib import Path
+
+    beside = Path(__file__).resolve().parents[2] / "python_molecular_editor"
+    monkeypatch.syspath_prepend(str(beside / "moleditpy" / "src"))
+    pytest.importorskip("moleditpy.ui.edit_actions_logic")
+    host = HostStandIn(context, qapp)
+    monkeypatch.setattr(context, "get_main_window", lambda: host)
+
+    def set_molecule(self, mol):
+        self._current_molecule = host.view_3d_manager.current_mol = mol
+
+    monkeypatch.setattr(
+        FakeContext,
+        "current_molecule",
+        property(lambda self: self._current_molecule, set_molecule),
+    )
+
+    def clear_all(skip_check=False):
+        context.current_molecule = None
+        context.project = None
+        edits = host.edit_actions_manager
+        edits.undo_stack.clear()
+        edits.redo_stack.clear()
+        edits.push_undo_state()
+        host.set_has_unsaved_changes(False)
+
+    monkeypatch.setattr(host.edit_actions_manager, "clear_all", clear_all)
+    return host
+
+
+def _atoms_in(state):
+    from rdkit import Chem
+
+    return Chem.Mol(state["mol_3d"]).GetNumAtoms() if state.get("mol_3d") else 0
+
+
+def test_undo_returns_to_the_loaded_molecule(context, host):
+    window = context.menus[MENU]()
+    edits = host.edit_actions_manager
+    edits.push_undo_state()
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    assert not host.state_manager.has_unsaved_changes
+    assert [_atoms_in(state) for state in edits.undo_stack] == [3]
+
+    context.current_molecule = _moved(context.current_molecule, 0.3)
+    edits.push_undo_state()
+    assert [_atoms_in(state) for state in edits.undo_stack] == [3, 3]
+
+
+def test_first_undo_state_of_a_file_opened_by_moleditpy(context, host):
+    path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    from esp_analyzer.gui import build_molecule
+
+    edits = host.edit_actions_manager
+    edits.push_undo_state()  # the empty document
+    context.current_molecule = build_molecule(read_wfn(path))
+    context.project = path
+    host.set_has_unsaved_changes(False)
+    window = context.menus[MENU]()
+    assert window.path == path
+    assert [_atoms_in(state) for state in edits.undo_stack] == [3]
+    assert not host.state_manager.has_unsaved_changes
+
+    # Steps of the user are kept.
+    edits.undo_stack.append(edits.undo_stack[-1])
+    assert window.load_file(path)
+    assert len(edits.undo_stack) == 2
+
+
+def test_overlay_beside_that_of_another_analyzer(context):
+    window = _calculated_water(context)
+    context.plotter.actors["nci_surface"] = pv.Actor()
+    renders = context.plotter.renders
+    for _ in range(3):
+        context.plotter.actors["nci_surface"] = pv.Actor()  # drawn again by the other
+        window.follow_host()
+    assert context.plotter.renders == renders
+
+
+def _late(context, monkeypatch, state, project):
+    """Load the plugin's part of *project*, with the timer replaced by a direct call."""
+    from PySide6.QtCore import QTimer
+
+    monkeypatch.setattr(QTimer, "singleShot", lambda _ms, call: call())
+    context.project = str(project)
+    context.load(state)
+
+
+def test_unread_project_entry_is_saved_again(context, tmp_path, monkeypatch):
+    state = {"wfn": "C:/gone/h2o.wfn", "isovalue": 0.002, "units": "kcal/mol"}
+    context.current_molecule = _benzene()
+    _late(context, monkeypatch, state, tmp_path / "work.pmeprj")
+    assert "h2o.wfn was not found" in context.messages[-1]
+    assert context.save() == state
+    for reset in context.resets:  # File > New
+        reset()
+    assert context.save() == {}
+
+
+def test_copied_project_uses_its_own_file(context, tmp_path, monkeypatch):
+    first, _ = _two_files(tmp_path)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "neutral.wfn").write_bytes((tmp_path / "neutral.wfn").read_bytes())
+    from esp_analyzer.gui import build_molecule
+
+    context.current_molecule = build_molecule(read_wfn(first))
+    _late(context, monkeypatch, {"wfn": first}, copy / "work.pmeprj")
+    window = context.windows[plugin.WINDOW_ID]
+    assert os.path.samefile(window.path, copy / "neutral.wfn")
+    assert context.modified == 0  # opening a project does not change it
+
+
+def test_file_of_another_molecule_beside_the_project(context, tmp_path, monkeypatch):
+    """The stored path is used if the file beside the project does not fit."""
+    first, _ = _two_files(tmp_path)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    with open(os.path.join(SAMPLES, "benzene.wfn"), "rb") as handle:
+        (copy / "neutral.wfn").write_bytes(handle.read())
+    from esp_analyzer.gui import build_molecule
+
+    context.current_molecule = build_molecule(read_wfn(first))
+    _late(context, monkeypatch, {"wfn": first}, copy / "work.pmeprj")
+    assert os.path.samefile(context.windows[plugin.WINDOW_ID].path, first)
+
+
+def test_display_options_mark_the_project_as_modified(context):
+    window = _calculated_water(context)
+    for change in (
+        lambda: window.opacity_spin.setValue(0.4),
+        lambda: window.cmap_combo.setCurrentText("viridis"),
+        lambda: window.units_combo.setCurrentText("kcal/mol"),
+        lambda: window.show_extrema_check.setChecked(False),
+        lambda: window.range_combo.setCurrentText("Manual"),
+        lambda: window.min_spin.setValue(-7.0),
+        lambda: window.isovalue_spin.setValue(0.002),
+    ):
+        before = context.modified
+        change()
+        assert context.modified == before + 1
+    state = window.state_for_project()
+    before = context.modified
+    assert window.restore(window.path, state)
+    assert context.modified == before
+
+
+def test_summary_and_csv_name_the_parameters(context, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    window = context.menus[MENU]()
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    window.isovalue_spin.setValue(0.002)
+    _calculate(window)
+    line = "ρ = 0.002 a.u., spacing 0.45 Bohr, padding 4 Bohr"
+    assert line in window.summary_label.text()
+    out = tmp_path / "out.csv"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(out), ""))
+    window.export_results()
+    text = out.read_text(encoding="utf-8")
+    assert "Isovalue (rho),0.002,a.u." in text
+    assert "Grid spacing,0.45,Bohr" in text
+    assert "Padding,4,Bohr" in text
+    assert f"Plugin version,{plugin.PLUGIN_VERSION}," in text
+
+    window.isovalue_spin.setValue(0.001)
+    assert line in window.summary_label.text()
+    assert "were changed since" in window.summary_label.text()
+
+
+def test_cube_quantity_is_chosen_before_the_file_name(context, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    window = context.menus[MENU]()
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    offered = []
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda _w, title, path, _f: offered.append((title, path)) or ("", ""),
+    )
+    for action in window.export_cube_button.menu().actions():
+        action.trigger()
+    assert [os.path.basename(path) for _, path in offered] == [
+        "h2o_631gd_esp.cube",
+        "h2o_631gd_density.cube",
+    ]
+    assert "Density" in offered[1][0]
+
+
+def test_cancel_does_not_wait_for_a_busy_worker(context, monkeypatch):
+    import threading
+    import time
+
+    from esp_analyzer import gui
+
+    release, entered = threading.Event(), threading.Event()
+
+    def busy(*_args, **_kwargs):
+        entered.set()
+        release.wait(20)
+
+    monkeypatch.setattr(gui, "build_density_surface", busy)
+    monkeypatch.setattr(gui, "_CANCEL_WAIT", 50)
+    window = context.menus[MENU]()
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    window.calculate()
+    worker = window._worker
+    assert entered.wait(10)
+    start = time.monotonic()
+    try:
+        window._cancel_worker()
+        assert time.monotonic() - start < 5
+        assert worker in gui._ABANDONED
+        assert window.calculate_button.isEnabled()
+        window.close()
+    finally:
+        release.set()
+    assert worker.wait(10_000)
+    QCoreApplication.processEvents()
+    assert worker not in gui._ABANDONED
+    assert window.result is None
+
+
+def test_ion_without_electrons_is_named(context, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    path = tmp_path / "nacl.wfn"
+    path.write_text(NACL_ECP, encoding="utf-8")
+    window = context.menus[MENU]()
+    assert window.load_file(str(path))
+    assert "No core electrons in the file (ECP): Na1, Cl2" in (
+        window.summary_label.text()
+    )
+    _calculate(window, 0.4, 5.0)
+    assert "does not enclose Na1:" in window.summary_label.text()
+    out = tmp_path / "out.csv"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(out), ""))
+    window.export_results()
+    assert "does not enclose Na1:" in out.read_text(encoding="utf-8")
+
+    assert window.load_file(os.path.join(SAMPLES, "gamess_bih3_sbkjc.wfn"))
+    _calculate(window, 0.4, 5.0)
+    assert "does not enclose" not in window.summary_label.text()
+
+
+#: Na+ Cl- as two ECPs leave it: no electron on Na, one s and three p pairs on Cl.
+NACL_ECP = """NaCl, constructed
+GAUSSIAN            4 MOL ORBITALS      4 PRIMITIVES        2 NUCLEI
+  NA    1    (CENTRE  1)   0.00000000  0.00000000  0.00000000  CHARGE =  1.0
+  CL    2    (CENTRE  2)   0.00000000  0.00000000  4.46000000  CHARGE =  7.0
+CENTRE ASSIGNMENTS    2  2  2  2
+TYPE ASSIGNMENTS      1  2  3  4
+EXPONENTS  0.4000000D+00 0.3000000D+00 0.3000000D+00 0.3000000D+00
+MO    1     MO 0.0        OCC NO =    2.0000000  ORB. ENERGY =   -1.000000
+  0.35847000D+00  0.00000000D+00  0.00000000D+00  0.00000000D+00
+MO    2     MO 0.0        OCC NO =    2.0000000  ORB. ENERGY =   -0.400000
+  0.00000000D+00  0.31655000D+00  0.00000000D+00  0.00000000D+00
+MO    3     MO 0.0        OCC NO =    2.0000000  ORB. ENERGY =   -0.400000
+  0.00000000D+00  0.00000000D+00  0.31655000D+00  0.00000000D+00
+MO    4     MO 0.0        OCC NO =    2.0000000  ORB. ENERGY =   -0.400000
+  0.00000000D+00  0.00000000D+00  0.00000000D+00  0.31655000D+00
+END DATA
+ TOTAL ENERGY =     -14.000000000000 THE VIRIAL(-V/T)=   2.00000000
+"""

@@ -46,6 +46,7 @@ chosen nuclei. Largest deviation from Multiwfn (main function 5, total ESP) in a
 | TcO₄⁻, YCl₃, [Co(CN)₆]³⁻ | PBE-DKH/DKH-def2-SVP | 2 × 10⁻⁷ |
 | ReO₄⁻, OsO₄ | PBE-DKH/DKH-def2-SVP | 4 × 10⁻⁷ |
 | [IrCl₆]³⁻ | PBE-DKH/DKH-def2-SVP | 5 × 10⁻⁷ |
+| [PdCl₄]²⁻ (s to g functions, ECP) | B3LYP/def2-QZVPP | 1 × 10⁻⁷ |
 
 HI with EDF (`gaussian_hi_lanl2dz.wfx`) is different by design. Multiwfn leaves the EDF core
 density out of V(r); this plugin includes it together with the full nuclear charge. On the
