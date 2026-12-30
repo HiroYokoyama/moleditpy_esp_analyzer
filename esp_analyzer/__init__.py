@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "ESP Analyzer"
-PLUGIN_VERSION = "0.1.9"
+PLUGIN_VERSION = "0.1.10"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Electrostatic potential (ESP) analysis of wavefunction files (.wfn, .wfx): "

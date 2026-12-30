@@ -9,6 +9,7 @@ GAMESS:
 | Files | Origin |
 |---|---|
 | other `*.wfn` | written by `orca_2aim` from the converged orbitals |
+| `caffeine.wfn.gz` | caffeine, B3LYP-D3/def2-SVP, optimized, by `orca_2aim`; compressed |
 | `gaussian_h2o_mp2.wfn` | written by Gaussian, natural orbitals of the relaxed MP2 density of water |
 | `gamess_bih3_sbkjc.wfn` | written by GAMESS, BiH₃ with an ECP and no core density |
 | `gaussian_hi_lanl2dz.wfx` | written by Gaussian (`Output=WFX`), B3LYP/LANL2DZ with EDF core density |
@@ -46,6 +47,7 @@ chosen nuclei. Largest deviation from Multiwfn (main function 5, total ESP) in a
 | TcO₄⁻, YCl₃, [Co(CN)₆]³⁻ | PBE-DKH/DKH-def2-SVP | 2 × 10⁻⁷ |
 | ReO₄⁻, OsO₄ | PBE-DKH/DKH-def2-SVP | 4 × 10⁻⁷ |
 | [IrCl₆]³⁻ | PBE-DKH/DKH-def2-SVP | 5 × 10⁻⁷ |
+| LaCl₃, GdCl₃, CeF₄ (ECP), at 800 vertices of the surface | PBE/def2-TZVP | 8 × 10⁻⁷ |
 | [PdCl₄]²⁻ (s to g functions, ECP) | B3LYP/def2-QZVPP | 1 × 10⁻⁷ |
 
 HI with EDF (`gaussian_hi_lanl2dz.wfx`) is different by design. Multiwfn leaves the EDF core
@@ -80,9 +82,14 @@ two columns count the surface extrema.
 | Ni(CO)₄ | PBE0/def2-SVP | 158.70 / 158.70 | 12.88 / 12.90 | −8.21 / −8.19 | 32.7 / 32.5 | 18.7 / 18.8 | 0.231 / 0.232 | 10.06 / 10.06 | −15.09 / −15.12 | 20.13 / 20.15 | 12 / 19 | 8 / 8 |
 | TcO₄⁻ | PBE-DKH/DKH-def2-SVP | 106.96 / 106.96 | — | −179.69 / −179.69 | 0.0 / 0.0 | 32.6 / 32.7 | 0.000 / 0.000 | 3.92 / 3.93 | −184.92 / −184.94 | −155.58 / −155.53 | 8 / 8 | 12 / 12 |
 | YCl₃ | PBE-DKH/DKH-def2-SVP | 145.14 / 145.14 | 50.02 / 49.95 | −12.40 / −12.41 | 2714.0 / 2715.8 | 21.7 / 21.6 | 0.008 / 0.008 | 31.88 / 31.89 | −17.15 / −17.15 | 224.97 / 225.02 | 2 / 2 | 6 / 6 |
+| Naphthalene | B3LYP-D3/def2-SVP | 173.53 / 173.54 | 11.90 / 11.91 | −13.36 / −13.35 | 31.0 / 30.9 | 47.1 / 47.2 | 0.239 / 0.239 | 12.55 / 12.55 | −22.59 / −22.58 | 20.36 / 20.36 | 12 / 12 | 9 / 10 |
+| Aspirin | B3LYP-D3/def2-SVP | 203.02 / 203.02 | 15.68 / 15.69 | −20.63 / −20.63 | 174.2 / 174.3 | 273.7 / 273.9 | 0.238 / 0.238 | 18.11 / 18.11 | −58.99 / −59.01 | 77.35 / 77.42 | 11 / 12 | 6 / 8 |
+| Benzene dimer | B3LYP-D3/def2-SVP | 215.17 / 215.17 | 9.65 / 9.65 | −11.73 / −11.74 | 21.7 / 21.7 | 70.3 / 70.2 | 0.180 / 0.180 | 10.24 / 10.24 | −27.76 / −27.76 | 17.82 / 17.83 | 12 / 14 | 6 / 8 |
+| Caffeine | B3LYP-D3/def2-SVP | 214.11 / 214.11 | 15.70 / 15.70 | −27.59 / −27.62 | 151.8 / 151.8 | 328.6 / 328.4 | 0.216 / 0.216 | 19.20 / 19.20 | −60.07 / −60.07 | 50.23 / 50.27 | 11 / 13 | 9 / 9 |
+| Tetraphenylporphyrin (78 atoms) | BP86/def2-SVP | 631.28 / 631.27 | 10.49 / 10.49 | −13.81 / −13.82 | 34.0 / 34.1 | 69.8 / 69.7 | 0.220 / 0.221 | 12.13 / 12.13 | −45.09 / −45.08 | 21.63 / 21.65 | 34 / 36 | 24 / 24 |
 
 Largest deviations: area 0.05 % (BiH₃; 0.01 % otherwise), Π 0.2 %, V_min 4 × 10⁻⁵ a.u., V_max
-2 × 10⁻⁴ a.u. (BiH₃) and 5 × 10⁻⁵ a.u. otherwise (0.03 kcal/mol), σ²_tot 1.1 %, V̄⁺ and V̄⁻
+2 × 10⁻⁴ a.u. (BiH₃) and 7 × 10⁻⁵ a.u. otherwise (0.04 kcal/mol), σ²_tot 1.1 %, V̄⁺ and V̄⁻
 2.3 %, σ²₊ and σ²₋ 6.6 %, ν 0.0070 (3 % for formaldehyde, 7 % for HCl). The reasons:
 
 - **V̄⁺, V̄⁻, σ²₊, σ²₋ and ν** depend on which triangles count as positive. Both programs assign a
@@ -101,6 +108,21 @@ Largest deviations: area 0.05 % (BiH₃; 0.01 % otherwise), Π 0.2 %, V_min 4 ×
 The vertices of the contour are moved onto the isosurface (Newton steps on ln ρ). Up to 0.1.7 they
 were not, which gave 0.2 to 0.5 % too much area, V_max up to 1 % off and sometimes two minima
 instead of one at the oxygen atom of water.
+
+### Other isovalues
+
+The water dimer, formaldehyde, HCl, benzene, water (MP2) and CH₃Br were also compared at ρ = 0.0004, 0.002 and
+0.01 a.u. (some also at 0.0001 and 0.1). V agrees within 4 × 10⁻⁶ a.u. at the vertices of Multiwfn, and the areas within
+0.01 %. For the water dimer (units as above, plugin / Multiwfn):
+
+| ρ | Area (Å²) | V̄⁺ | V̄⁻ | ν | Π | V_min | V_max |
+|---|---|---|---|---|---|---|---|
+| 0.0004 | 91.26 / 91.27 | 32.53 / 32.54 | −29.23 / −29.24 | 0.248 / 0.248 | 30.82 / 30.82 | −63.17 / −63.15 | 68.78 / 68.79 |
+| 0.002 | 68.22 / 68.23 | 45.46 / 45.57 | −41.35 / −41.26 | 0.233 / 0.234 | 43.45 / 43.47 | −84.21 / −84.18 | 113.69 / 113.56 |
+| 0.01 | 46.26 / 46.27 | 80.74 / 80.79 | −55.38 / −55.37 | 0.177 / 0.177 | 68.44 / 68.48 | −108.34 / −108.34 | 233.47 / 233.81 |
+
+Closer to the nuclei V changes faster along the surface, so quantities taken from the mesh depend more on the grid:
+at ρ = 0.01, ν of HCl is 0.0034 / 0.0027 at 0.25 bohr and 0.0031 / 0.0032 at 0.10 bohr.
 
 ### Published values
 
@@ -135,13 +157,12 @@ integration settings of the published work are not known in detail.
 
 ### Not compared
 
-ESP on isovalues other than 0.001 a.u., cube files read by Multiwfn, functions beyond g, and
-molecules of more than 21 atoms. The molecular volume is not reported by the plugin.
+Cube files read by Multiwfn, functions beyond g, and molecules of more than 78 atoms. The molecular volume is not reported by the plugin.
 
 ### Automated tests
 
-`test_esp.py` holds single numbers printed by Multiwfn for water, the water dimer and HI
-(`test_surface_agrees_with_multiwfn`); the program itself is not needed to run it.
+`test_esp.py` holds single numbers printed by Multiwfn for water, the water dimer (four isovalues), HI
+and caffeine (`test_*_with_multiwfn`); the program itself is not needed to run it.
 
 Multiwfn asks to be cited wherever it is used:
 
