@@ -19,7 +19,7 @@ MoleditPy plugin for exact quantum-mechanical electrostatic potential (ESP) anal
   `V(r) = Σ_A Z_A / |r - R_A| - ∫ ρ(r') / |r - r'| dr'`
 - Builds electron-density isosurfaces (default ρ = 0.001 a.u.) directly from the wavefunction and maps V(r) onto the 3D surface in MoleditPy.
 - Computes quantitative molecular surface statistics (surface area, V_min, V_max, V̄_S, V̄_S⁺, V̄_S⁻, variance σ²_tot, balance parameter ν, internal charge separation Π) and locates local surface maxima and minima.
-- Interactive 3D visualization controls: colormap, units (`a.u.` or `kcal/mol`), auto/manual color range, opacity, and toggleable extrema markers.
+- Interactive 3D visualization controls: colormap, units (`a.u.` or `kcal/mol`), auto/manual color range, opacity, and markers of the extrema (**Show extrema markers**, off by default).
 - Export of surface statistics and extrema to CSV, and 3D ESP or electron-density grids to standard Gaussian `.cube` files.
 
 ## Usage
