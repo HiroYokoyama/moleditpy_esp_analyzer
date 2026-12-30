@@ -198,6 +198,28 @@ def _reaches_edge(rho, dims, isovalue):
     )
 
 
+def _onto_isosurface(points, wfn, isovalue, spacing):
+    """Move the vertices of the contour (Bohr) onto the isosurface.
+
+    The contour filter interpolates linearly between grid points, but the density decays
+    exponentially: at a spacing of 0.25 Bohr the vertices lie up to 6 % below the
+    isovalue, unevenly, which shifts the ESP and splits its flat extrema. Two Newton
+    steps on ln(rho) along the gradient remove that. A vertex that would leave its voxel
+    is not moved.
+    """
+    moved = points.copy()
+    for _ in range(2):
+        rho, gradient = wfn.gradient(moved)
+        slope = np.einsum("ij,ij->i", gradient, gradient)
+        good = (rho > 0.0) & (slope > 0.0)
+        step = np.zeros_like(rho)
+        step[good] = np.log(isovalue / rho[good]) * rho[good] / slope[good]
+        moved += step[:, None] * gradient
+    far = ~(np.linalg.norm(moved - points, axis=1) <= spacing)
+    moved[far] = points[far]
+    return moved
+
+
 def build_density_surface(
     wfn, isovalue=0.001, spacing=0.25, padding=6.0, progress=None, stop=None
 ):
@@ -260,7 +282,15 @@ def build_density_surface(
         wfn=wfn,
         isovalue=isovalue,
     )
-    return surface if surface.n_points > 0 else None
+    if surface.n_points == 0:
+        return None
+    if stop is not None and stop():
+        raise InterruptedError("stopped by the user")
+    vertices = np.asarray(surface.points, dtype=float) / BOHR_TO_ANGSTROM
+    surface.points = (
+        _onto_isosurface(vertices, wfn, isovalue, spacing) * BOHR_TO_ANGSTROM
+    )
+    return surface
 
 
 def compute_surface_statistics(surface, values_au):

@@ -690,15 +690,15 @@ def test_numerical_regression_points_and_full_surface():
 
     # Full 3D density-isosurface ESP regression on H2O, benzene, and ECP+EDF HI
     surf_cases = [
-        ("h2o_631gd.wfn", 0.35, 42.755001, -0.06605338, 0.07843059, 0.00075552),
-        ("benzene.wfn", 0.40, 125.451859, -0.03274177, 0.02314151, -0.00052281),
+        ("h2o_631gd.wfn", 0.35, 42.257249, -0.06676592, 0.07914696, 0.00081234),
+        ("benzene.wfn", 0.40, 124.502063, -0.03281803, 0.02326128, -0.00046908),
         (
             "gaussian_hi_lanl2dz.wfx",
             0.40,
-            76.802775,
-            -0.01364151,
-            0.03398773,
-            0.00370702,
+            76.286321,
+            -0.01364319,
+            0.03473585,
+            0.00381356,
         ),
     ]
     for fname, sp, exp_area, exp_vmin, exp_vmax, exp_vmean in surf_cases:
@@ -779,9 +779,9 @@ def test_ecp_core_cavity_removed_at_high_isovalues_and_multi_molecule_kept():
     surf80 = build_density_surface(hi, isovalue=0.080, spacing=0.25, padding=5.0)
     vals80 = ElectrostaticPotential(hi).evaluate(surf80.points / BOHR_TO_ANGSTROM)
     stats80 = compute_surface_statistics(surf80, vals80)
-    assert stats80["area_ang2"] == pytest.approx(15.810699, rel=1e-4)
-    assert stats80["v_max_au"] == pytest.approx(0.924957, rel=1e-4)
-    assert stats80["sigma_tot_sq_au2"] == pytest.approx(0.015864, rel=1e-3)
+    assert stats80["area_ang2"] == pytest.approx(15.821665, rel=1e-4)
+    assert stats80["v_max_au"] == pytest.approx(0.911646, rel=1e-4)
+    assert stats80["sigma_tot_sq_au2"] == pytest.approx(0.0154326, rel=1e-3)
 
     # At iso = 0.100 a.u., H and I valence shells pinch apart (neither is an enclosed core cavity).
     surf100 = build_density_surface(hi, isovalue=0.100, spacing=0.25, padding=5.0)
@@ -853,3 +853,82 @@ def test_unresolved_ecp_core_hole_leaves_no_surface(isovalue, spacing, padding):
         surface.points / BOHR_TO_ANGSTROM - wfn.coords[1], axis=1
     ).min()
     assert nearest > 3.0
+
+
+def test_grid_size_limit_refused_before_allocation(tmp_path, monkeypatch):
+    """A grid of too many points is refused with a message instead of filling the memory."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer import surface
+    from esp_analyzer.cube import export_gaussian_cube
+
+    benzene = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    low, high = benzene.coords.min(axis=0) - 12.0, benzene.coords.max(axis=0) + 12.0
+    with pytest.raises(ValueError, match="increase the spacing"):
+        surface.grid_shape(low, high, 0.08)  # 50 million points
+
+    monkeypatch.setattr(surface, "MAX_GRID_POINTS", 1000)
+    wfn = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    with pytest.raises(ValueError, match="increase the spacing"):
+        build_density_surface(wfn, spacing=1.0)
+    for kind in ("esp", "density"):
+        path = tmp_path / f"{kind}.cube"
+        with pytest.raises(ValueError, match="increase the spacing"):
+            export_gaussian_cube(str(path), wfn, spacing=1.0, kind=kind)
+        assert not path.exists()
+
+
+def test_tasks_are_made_on_demand(monkeypatch):
+    """The first Cancel check comes after one batch, not after listing all tasks."""
+    potential = ElectrostaticPotential(read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn")))
+    made = [0]
+    original = potential._tasks
+
+    def counted(count):
+        for task in original(count):
+            made[0] += 1
+            yield task
+
+    monkeypatch.setattr(potential, "_tasks", counted)
+    points = np.random.default_rng(0).uniform(3.0, 6.0, (60_000, 3))
+    fractions = []
+    assert potential.evaluate(points, lambda f: fractions.append(f) or False) is None
+    assert 0.0 < fractions[0] < 1.0
+    assert made[0] == 8
+
+    made[0] = 0
+    fractions.clear()
+    assert potential.evaluate(points[:4500], fractions.append) is not None
+    assert fractions[-1] == 1.0
+
+
+def test_cancelled_cube_export_keeps_the_old_file(tmp_path):
+    """Stopping while the file is written leaves neither a partial nor a lost file."""
+    from esp_analyzer.cube import write_gaussian_cube
+
+    wfn = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    path = tmp_path / "out.cube"
+    path.write_text("old", encoding="utf-8")
+    calls = iter([False, True])
+    with pytest.raises(InterruptedError):
+        write_gaussian_cube(
+            str(path),
+            wfn,
+            np.zeros((4, 4, 4)),
+            [0, 0, 0],
+            1.0,
+            stop=lambda: next(calls),
+        )
+    assert [p.name for p in tmp_path.iterdir()] == ["out.cube"]
+    assert path.read_text(encoding="utf-8") == "old"
+
+
+def test_vertices_lie_on_the_isosurface():
+    """Linear interpolation left the vertices up to 6 % below the isovalue."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    for name in ("h2o_631gd.wfn", "gaussian_hi_lanl2dz.wfx"):
+        wfn = read_wfn(os.path.join(SAMPLES, name))
+        mesh = build_density_surface(wfn, isovalue=0.001, spacing=0.3)
+        rho = wfn.density(np.asarray(mesh.points, dtype=float) / BOHR_TO_ANGSTROM)
+        assert np.allclose(rho, 0.001, rtol=1e-4), name

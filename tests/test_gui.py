@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from unittest.mock import MagicMock
 
@@ -807,3 +808,39 @@ def test_rewritten_file_is_read_again(context, tmp_path, monkeypatch):
     assert window.wfn is None
     assert window.result is None
     assert not window.export_button.isEnabled()
+
+
+def test_project_keeps_color_range_and_checkboxes(context):
+    path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    first = EspDialog(context)
+    first.show()
+    assert first.load_file(path)
+    first.units_combo.setCurrentText("kcal/mol")
+    first.range_combo.setCurrentText("Manual")
+    first.min_spin.setValue(-20.0)
+    first.max_spin.setValue(30.0)
+    first.show_extrema_check.setChecked(False)
+    state = json.loads(json.dumps(first.state_for_project()))
+    first.close()
+
+    second = EspDialog(context)
+    second.show()
+    assert second.restore(path, state)
+    assert second.range_combo.currentText() == "Manual"
+    assert (second.min_spin.value(), second.max_spin.value()) == (-20.0, 30.0)
+    assert second.min_spin.isEnabled() and second.max_spin.isEnabled()
+    assert second.show_surface_check.isChecked()
+    assert not second.show_extrema_check.isChecked()
+    second.close()
+
+    # Projects of older versions, and unusable values, keep the defaults.
+    third = EspDialog(context)
+    third.show()
+    bad = {"range": "Other", "range_min": "x", "show_surface": 0}
+    for old in ({"wfn": path, "units": "a.u."}, bad):
+        assert third.restore(path, old)
+        assert third.range_combo.currentText() == "Symmetric"
+        assert not third.min_spin.isEnabled()
+        assert third.show_surface_check.isChecked()
+        assert third.show_extrema_check.isChecked()
+    third.close()
