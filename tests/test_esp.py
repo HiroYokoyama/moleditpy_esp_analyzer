@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import math
 import os
 
@@ -12,6 +13,7 @@ from esp_analyzer.esp import (
     ElectrostaticPotential,
     _boys_table,
     boys,
+    missing_electrons_note,
     validate_wavefunction,
 )
 from esp_analyzer.surface import (
@@ -25,6 +27,7 @@ from esp_analyzer.wavefunction import (
     BOHR_TO_ANGSTROM,
     Wavefunction,
     WfnError,
+    parse_wfn,
     read_wfn,
 )
 
@@ -871,7 +874,17 @@ def test_small_negative_natural_occupations_accepted(tmp_path):
         out = tmp_path / f"{kind}.cube"
         assert export_gaussian_cube(str(out), wfn, spacing=1.5, kind=kind)
 
-    wfn.occupations[-1] = -0.1001
+
+def test_occupations_of_a_spin_contaminated_density_are_accepted_with_a_note():
+    """UMP2 of the pyridine cation reaches -0.25 with a whole number of electrons."""
+    wfn = _mp2_water()
+    assert missing_electrons_note(wfn) == ""
+    wfn.occupations[[0, -1]] += (0.25, -0.25)
+    validate_wavefunction(wfn)
+    ElectrostaticPotential(wfn)
+    assert "occupation of -0.25" in missing_electrons_note(wfn)
+
+    wfn.occupations[-1] = -0.51
     with pytest.raises(WfnError, match="must not be negative"):
         validate_wavefunction(wfn)
 
@@ -1023,6 +1036,49 @@ def test_surface_agrees_with_multiwfn(name, area, v_min, v_max, pi):
     assert stats["v_min_au"] == pytest.approx(v_min, abs=6e-5)
     assert stats["v_max_au"] == pytest.approx(v_max, abs=6e-5)
     assert stats["pi_au"] == pytest.approx(pi, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    "isovalue, padding, area, v_min, v_max, pi",
+    [
+        (0.0004, 8.0, 91.269, -0.063154, 0.068792, 0.030824),
+        (0.002, 6.0, 68.225, -0.084182, 0.11356, 0.043465),
+        (0.01, 6.0, 46.266, -0.10834, 0.23381, 0.068476),
+    ],
+)
+def test_other_isovalues_agree_with_multiwfn(isovalue, padding, area, v_min, v_max, pi):
+    """The water dimer; printed by Multiwfn as above."""
+    pytest.importorskip("pyvista")
+    from esp_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    wfn = read_wfn(os.path.join(SAMPLES, "water_dimer.wfn"))
+    mesh = build_density_surface(wfn, isovalue=isovalue, spacing=0.25, padding=padding)
+    points = np.asarray(mesh.points, dtype=float) / BOHR_TO_ANGSTROM
+    stats = compute_surface_statistics(
+        mesh, ElectrostaticPotential(wfn).evaluate(points)
+    )
+    assert stats["area_ang2"] == pytest.approx(area, rel=5e-4)
+    # The extremes are those of the vertices, so they depend on the mesh.
+    assert stats["v_min_au"] == pytest.approx(v_min, rel=2e-3)
+    assert stats["v_max_au"] == pytest.approx(v_max, rel=2e-3)
+    assert stats["pi_au"] == pytest.approx(pi, rel=1e-3)
+
+
+def test_caffeine_agrees_with_multiwfn():
+    """V at vertices of the rho = 0.001 surface of Multiwfn: extremes and four others."""
+    points, printed = zip(
+        ([-9.1521613, 0.2068043, -0.0486128], -0.06006908),
+        ([8.7641851, 1.8408149, 0.1656975], 0.05026779),
+        ([-4.0733591, 3.9813028, -3.0181692], 0.00875511),
+        ([6.6401125, -5.4128949, -2.3292008], 0.02171862),
+        ([-7.2294326, 6.2167423, -0.3254879], 0.01061522),
+        ([-4.5038918, -5.9272619, 3.3337851], 0.00352588),
+    )
+    with gzip.open(os.path.join(SAMPLES, "caffeine.wfn.gz"), "rt") as handle:
+        wfn = parse_wfn(handle.read())
+    np.testing.assert_allclose(wfn.density(np.array(points)), 0.001, rtol=0.05)
+    values = ElectrostaticPotential(wfn).evaluate(np.array(points))
+    np.testing.assert_allclose(values, printed, atol=1e-6)
 
 
 def test_missing_electrons_are_reported():

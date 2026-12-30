@@ -1083,7 +1083,8 @@ def _atoms_in(state):
 def test_undo_returns_to_the_loaded_molecule(context, host):
     window = context.menus[MENU]()
     edits = host.edit_actions_manager
-    edits.push_undo_state()
+    edits.push_undo_state()  # the empty document, without changes after the start
+    host.set_has_unsaved_changes(False)
     assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
     assert not host.state_manager.has_unsaved_changes
     assert [_atoms_in(state) for state in edits.undo_stack] == [3]

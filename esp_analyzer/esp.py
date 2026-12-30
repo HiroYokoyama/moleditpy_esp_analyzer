@@ -25,7 +25,10 @@ _TAYLOR = 6
 #: Hermite centres times points handled at once.
 _BLOCK = 60_000
 #: Relaxed MP2 and CI densities have natural occupations slightly below zero.
-_LOWEST_OCCUPATION = -0.1
+#: Spin-contaminated UMP2 densities reach about -0.25; far below, the file is wrong.
+_LOWEST_OCCUPATION = -0.5
+#: A lower occupation than this one gets a note; it is still used unchanged.
+_UNUSUAL_OCCUPATION = -0.1
 #: The occupations of a complete file add up to the number of electrons this closely.
 _WHOLE_ELECTRONS = 0.05
 
@@ -107,8 +110,20 @@ def _indices(order):
     ]
 
 
+def _occupation_note(wfn):
+    """Say that the file holds an unusually negative occupation, or return ""."""
+    lowest = float(wfn.occupations.min(initial=0.0))
+    if lowest >= _UNUSUAL_OCCUPATION:
+        return ""
+    return (
+        f"Warning: The file has a natural occupation of {lowest:.2f}. That is typical of a relaxed "
+        "density of a spin-contaminated reference such as UHF, so the density "
+        "may be poor."
+    )
+
+
 def missing_electrons_note(wfn):
-    """Say that the orbitals do not hold all electrons of the molecule, or return "".
+    """Say why the density of the file is doubtful, or return "".
 
     Some programs write only a part of the natural orbitals of a correlated density.
     """
@@ -119,7 +134,7 @@ def missing_electrons_note(wfn):
         stated = wfn.alpha_electrons + wfn.beta_electrons
         said = f"but the file states {stated:g}"
     if abs(total - stated) <= _WHOLE_ELECTRONS:
-        return ""
+        return _occupation_note(wfn)
     return (
         f"Warning: the orbitals hold {total:.2f} electrons, {said}. The file may lack "
         "occupied orbitals; the potential then contains a false charge."
