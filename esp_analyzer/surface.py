@@ -235,15 +235,23 @@ def _reaches_edge(rho, dims, isovalue):
     )
 
 
-def _onto_isosurface(points, wfn, isovalue, spacing):
+def _onto_isosurface(points, wfn, isovalue, spacing, stop=None):
     """Move the vertices of the contour (Bohr) onto the isosurface.
 
     The contour filter interpolates linearly between grid points, but the density decays
     exponentially: at a spacing of 0.25 Bohr the vertices lie up to 6 % below the
     isovalue, unevenly, which shifts the ESP and splits its flat extrema. Two Newton
     steps on ln(rho) along the gradient remove that. A vertex that would leave its voxel
-    is not moved.
+    is not moved. Raises InterruptedError as soon as *stop* returns True.
     """
+    size = max(1000, 1_500_000 // max(1, len(wfn.exponents)))
+    if len(points) > size:  # in blocks, so that Cancel is obeyed
+        blocks = [points[i : i + size] for i in range(0, len(points), size)]
+        return np.concatenate(
+            [_onto_isosurface(b, wfn, isovalue, spacing, stop) for b in blocks]
+        )
+    if stop is not None and stop():
+        raise InterruptedError("stopped by the user")
     moved = points.copy()
     for _ in range(2):
         rho, gradient = wfn.gradient(moved)
@@ -326,7 +334,7 @@ def build_density_surface(
         raise InterruptedError("stopped by the user")
     vertices = np.asarray(surface.points, dtype=float) / BOHR_TO_ANGSTROM
     surface.points = (
-        _onto_isosurface(vertices, wfn, isovalue, spacing) * BOHR_TO_ANGSTROM
+        _onto_isosurface(vertices, wfn, isovalue, spacing, stop) * BOHR_TO_ANGSTROM
     )
     if bare:
         surface.field_data["bare_atoms"] = np.array(bare)

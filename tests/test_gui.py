@@ -13,6 +13,7 @@ pytest.importorskip("rdkit")
 pv = pytest.importorskip("pyvista")
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtWidgets import QWidget
 
 import esp_analyzer as plugin
 from esp_analyzer import view
@@ -1007,7 +1008,7 @@ def test_file_opened_in_the_window_names_the_document(context, tmp_path):
     assert context.get_current_file() == project
 
 
-class HostStandIn:
+class HostStandIn(QWidget):
     """The undo history and state of the real MoleditPy, on a minimal window."""
 
     def __init__(self, context, qapp):
@@ -1015,7 +1016,8 @@ class HostStandIn:
         from moleditpy.ui.app_state import StateManager
         from moleditpy.ui.edit_actions_logic import EditActionsManager
 
-        self._parts = MagicMock()
+        super().__init__()
+        self.__dict__["_parts"] = MagicMock()
         self.is_restoring_state = False
         self.initialization_complete = True
         self.context = context

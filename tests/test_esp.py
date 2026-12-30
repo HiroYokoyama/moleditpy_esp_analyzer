@@ -1042,3 +1042,19 @@ def test_missing_electrons_are_reported():
     assert "8.00 electrons, but the file states 10" in missing_electrons_note(wfn)
     far = ElectrostaticPotential(wfn).evaluate([[500.0, 0.0, 0.0]])[0]
     assert far * 500.0 == pytest.approx(2.0, abs=0.01)
+
+
+def test_cancel_while_the_vertices_are_moved():
+    from esp_analyzer.surface import _onto_isosurface
+
+    wfn = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    points = np.random.default_rng(1).uniform(3.0, 4.0, (200_000, 3))
+    calls = []
+
+    def stop():
+        calls.append(1)
+        return len(calls) > 1
+
+    with pytest.raises(InterruptedError):
+        _onto_isosurface(points, wfn, 0.001, 0.25, stop)
+    assert len(calls) == 2
