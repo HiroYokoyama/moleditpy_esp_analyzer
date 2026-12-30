@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 
 import numpy as np
 
@@ -25,6 +26,8 @@ _TAYLOR = 6
 _BLOCK = 60_000
 #: Relaxed MP2 and CI densities have natural occupations slightly below zero.
 _LOWEST_OCCUPATION = -0.1
+#: The occupations of a complete file add up to the number of electrons this closely.
+_WHOLE_ELECTRONS = 0.05
 
 
 def _boys_table(order):
@@ -102,6 +105,25 @@ def _indices(order):
         for v in range(n + 1)
         for t in range(n - v + 1)
     ]
+
+
+def missing_electrons_note(wfn):
+    """Say that the orbitals do not hold all electrons of the molecule, or return "".
+
+    Some programs write only a part of the natural orbitals of a correlated density.
+    """
+    total = wfn.electrons
+    stated = round(total)
+    said = "not a whole number"
+    if wfn.alpha_electrons is not None and wfn.beta_electrons is not None:
+        stated = wfn.alpha_electrons + wfn.beta_electrons
+        said = f"but the file states {stated:g}"
+    if abs(total - stated) <= _WHOLE_ELECTRONS:
+        return ""
+    return (
+        f"Warning: the orbitals hold {total:.2f} electrons, {said}. The file may lack "
+        "occupied orbitals; the potential then contains a false charge."
+    )
 
 
 def validate_wavefunction(wfn):
@@ -334,9 +356,20 @@ class ElectrostaticPotential:
             for order, found in groups.items()
         }
 
+    @staticmethod
+    def _step(order, count):
+        """Hermite centres of one task for *count* points."""
+        return max(1, _BLOCK // max(1, count) // (1 + order // 3))
+
+    def _task_count(self, count):
+        return sum(
+            math.ceil(len(exps) / self._step(order, count))
+            for order, (exps, _centres, _coeffs) in self._groups.items()
+        )
+
     def _tasks(self, count):
         for order, (exps, centres, coeffs) in self._groups.items():
-            step = max(1, _BLOCK // max(1, count) // (1 + order // 3))
+            step = self._step(order, count)
             for i in range(0, len(exps), step):
                 part = slice(i, i + step)
                 yield order, exps[part], centres[part], coeffs[part]
@@ -392,24 +425,22 @@ class ElectrostaticPotential:
                         self.charges[nonzero] / distance
                     ).sum(axis=1)
         chunks = [slice(i, i + 2000) for i in range(0, len(points), 2000)]
-        jobs = [
+        total = sum(self._task_count(len(points[chunk])) for chunk in chunks)
+        # Made on demand: a fine cube has tens of millions of them.
+        jobs = (
             (chunk, task)
             for chunk in chunks
             for task in self._tasks(len(points[chunk]))
-        ]
-        if not jobs:
-            return potential
+        )
+        done = 0
         with ThreadPoolExecutor(max(1, workers)) as pool:
-            for start in range(0, len(jobs), 8 * max(1, workers)):
-                batch = jobs[start : start + 8 * max(1, workers)]
+            while batch := list(islice(jobs, 8 * max(1, workers))):
                 parts = pool.map(
                     lambda job: self._electronic(points[job[0]], *job[1]), batch
                 )
                 for (chunk, _task), part in zip(batch, parts):
                     potential[chunk] -= part
-                if (
-                    progress is not None
-                    and progress((start + len(batch)) / len(jobs)) is False
-                ):
+                done += len(batch)
+                if progress is not None and progress(done / total) is False:
                     return None
         return potential

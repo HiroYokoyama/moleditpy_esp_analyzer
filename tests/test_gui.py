@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from unittest.mock import MagicMock
 
@@ -11,12 +12,19 @@ pytest.importorskip("PySide6")
 pytest.importorskip("rdkit")
 pv = pytest.importorskip("pyvista")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 
 import esp_analyzer as plugin
 from esp_analyzer import view
-from esp_analyzer.gui import EspDialog, export_csv, shortened
+from esp_analyzer.gui import (
+    CubeExportWorker,
+    EspDialog,
+    EspWorker,
+    export_csv,
+    shortened,
+)
 from esp_analyzer.surface import HARTREE_TO_KCAL
+from esp_analyzer.wavefunction import read_wfn
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -807,3 +815,94 @@ def test_rewritten_file_is_read_again(context, tmp_path, monkeypatch):
     assert window.wfn is None
     assert window.result is None
     assert not window.export_button.isEnabled()
+
+
+def test_project_keeps_color_range_and_checkboxes(context):
+    path = os.path.join(SAMPLES, "h2o_631gd.wfn")
+    first = EspDialog(context)
+    first.show()
+    assert first.load_file(path)
+    first.units_combo.setCurrentText("kcal/mol")
+    first.range_combo.setCurrentText("Manual")
+    first.min_spin.setValue(-20.0)
+    first.max_spin.setValue(30.0)
+    first.show_extrema_check.setChecked(False)
+    state = json.loads(json.dumps(first.state_for_project()))
+    first.close()
+
+    second = EspDialog(context)
+    second.show()
+    assert second.restore(path, state)
+    assert second.range_combo.currentText() == "Manual"
+    assert (second.min_spin.value(), second.max_spin.value()) == (-20.0, 30.0)
+    assert second.min_spin.isEnabled() and second.max_spin.isEnabled()
+    assert second.show_surface_check.isChecked()
+    assert not second.show_extrema_check.isChecked()
+    second.close()
+
+    # Projects of older versions, and unusable values, keep the defaults.
+    third = EspDialog(context)
+    third.show()
+    bad = {"range": "Other", "range_min": "x", "show_surface": 0}
+    for old in ({"wfn": path, "units": "a.u."}, bad):
+        assert third.restore(path, old)
+        assert third.range_combo.currentText() == "Symmetric"
+        assert not third.min_spin.isEnabled()
+        assert third.show_surface_check.isChecked()
+        assert third.show_extrema_check.isChecked()
+    third.close()
+
+
+def test_summary_warns_about_missing_electrons(context, tmp_path):
+    with open(os.path.join(SAMPLES, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        head, tail = handle.read().rsplit("2.00000000", 1)
+    path = tmp_path / "part.wfn"
+    path.write_text(head + "1.46997463" + tail, encoding="utf-8")
+    window = EspDialog(context)
+    window.show()
+    assert window.load_file(str(path))
+    assert "9.47 electrons, not a whole number" in window.summary_label.text()
+    window.spacing_spin.setValue(0.6)
+    window.calculate()
+    assert window._worker.wait(30000)
+    QCoreApplication.processEvents()
+    assert "Area" in window.summary_label.text()
+    assert "9.47 electrons, not a whole number" in window.summary_label.text()
+    window.close()
+
+
+def _cancel_midway(worker, stage):
+    """Run *worker*, cancel it at its first step in *stage*; the later percentages."""
+    later = []
+
+    def on_progress(text, percent):
+        if worker._stopped():
+            later.append(percent)
+        elif stage in text and percent > 0:
+            worker.requestInterruption()
+
+    finished = []
+    worker.progress.connect(on_progress, Qt.ConnectionType.DirectConnection)
+    worker.succeeded.connect(finished.append, Qt.ConnectionType.DirectConnection)
+    worker.start()
+    assert worker.wait(60000)
+    assert worker._stopped(), "the stage was never reached"
+    assert finished == []
+    return later
+
+
+def test_cancel_stops_the_evaluation_of_the_potential(qapp):
+    wfn = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    worker = EspWorker(wfn, 0.001, 0.6, 6.0)
+    assert _cancel_midway(worker, "Evaluating electrostatic potential") == []
+
+
+@pytest.mark.parametrize("kind", ["esp", "density"])
+def test_cancelled_cube_worker_keeps_the_old_file(qapp, tmp_path, kind):
+    wfn = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    path = tmp_path / "old.cube"
+    path.write_text("old", encoding="utf-8")
+    worker = CubeExportWorker(str(path), wfn, 1.0, 5.0, kind)
+    assert _cancel_midway(worker, "Exporting") == []
+    assert path.read_text(encoding="utf-8") == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["old.cube"]

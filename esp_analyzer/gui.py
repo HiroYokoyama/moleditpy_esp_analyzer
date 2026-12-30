@@ -32,7 +32,11 @@ from PySide6.QtWidgets import (
 
 from . import PLUGIN_NAME, PLUGIN_VERSION, view
 from .cube import export_gaussian_cube
-from .esp import ElectrostaticPotential, validate_wavefunction
+from .esp import (
+    ElectrostaticPotential,
+    missing_electrons_note,
+    validate_wavefunction,
+)
 from .surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
@@ -192,6 +196,11 @@ class EspWorker(QThread):
     def _stopped(self):
         return self._stop_event.is_set()
 
+    def _advance(self, stage, fraction):
+        """Report the progress; False once the user has cancelled."""
+        self.progress.emit(stage, int(100 * fraction))  # returns True in PySide6
+        return not self._stopped()
+
     def run(self):
         try:
             self.progress.emit("Building electron-density isosurface...", 0)
@@ -200,11 +209,8 @@ class EspWorker(QThread):
                 isovalue=self._isovalue,
                 spacing=self._spacing,
                 padding=self._padding,
-                progress=lambda frac: (
-                    self.progress.emit(
-                        "Building electron-density isosurface...", int(100 * frac)
-                    )
-                    or not self._stopped()
+                progress=lambda frac: self._advance(
+                    "Building electron-density isosurface...", frac
                 ),
                 stop=self._stopped,
             )
@@ -225,11 +231,8 @@ class EspWorker(QThread):
             workers = max(1, min(4, (os.cpu_count() or 2) - 1))
             values_au = potential.evaluate(
                 points_bohr,
-                progress=lambda frac: (
-                    self.progress.emit(
-                        "Evaluating electrostatic potential...", int(100 * frac)
-                    )
-                    or not self._stopped()
+                progress=lambda frac: self._advance(
+                    "Evaluating electrostatic potential...", frac
                 ),
                 workers=workers,
             )
@@ -282,6 +285,11 @@ class CubeExportWorker(QThread):
     def _stopped(self):
         return self._stop_event.is_set()
 
+    def _advance(self, stage, fraction):
+        """Report the progress; False once the user has cancelled."""
+        self.progress.emit(stage, int(100 * fraction))  # returns True in PySide6
+        return not self._stopped()
+
     def run(self):
         label = (
             "Exporting ESP cube..."
@@ -298,9 +306,7 @@ class CubeExportWorker(QThread):
                 padding=self._padding,
                 kind=self._kind,
                 source_name=self._source_name,
-                progress=lambda frac: (
-                    self.progress.emit(label, int(100 * frac)) or not self._stopped()
-                ),
+                progress=lambda frac: self._advance(label, frac),
                 stop=self._stopped,
                 workers=workers,
             )
@@ -612,6 +618,7 @@ class EspDialog(QDialog):
             f"Loaded {len(wfn.symbols)} atoms, {len(wfn.occupations)} orbitals, "
             f"{len(wfn.exponents)} primitives ({wfn.all_electrons:.2f} e). "
             "Click Calculate ESP to compute the isosurface."
+            f"{self._electron_note()}"
         )
         self.file_label.setText(shortened(os.path.basename(path)))
 
@@ -927,6 +934,11 @@ class EspDialog(QDialog):
         finally:
             self._updating_range = was
 
+    def _electron_note(self):
+        """A line for the summary if the file lacks electrons, else ""."""
+        note = missing_electrons_note(self.wfn) if self.wfn is not None else ""
+        return f"\n{note}" if note else ""
+
     def _populate_results(self):
         if self.result is None:
             return
@@ -940,6 +952,7 @@ class EspDialog(QDialog):
             f"V_mean: {stats['v_mean_au']:.4f} a.u.  |  "
             f"σ²_tot: {stats['sigma_tot_sq_au2']:.3e} a.u.²  |  "
             f"ν: {stats['nu']:.4f}  |  Π: {stats['pi_au']:.4f} a.u."
+            f"{self._electron_note()}"
         )
         self.table.setRowCount(len(extrema))
         for row, item in enumerate(extrema):
@@ -1120,6 +1133,11 @@ class EspDialog(QDialog):
             "units": self.units_combo.currentText(),
             "cmap": self.cmap_combo.currentText(),
             "opacity": self.opacity_spin.value(),
+            "range": self.range_combo.currentText(),
+            "range_min": self.min_spin.value(),
+            "range_max": self.max_spin.value(),
+            "show_surface": self.show_surface_check.isChecked(),
+            "show_extrema": self.show_extrema_check.isChecked(),
         }
 
     def restore(self, path, state):
@@ -1130,11 +1148,24 @@ class EspDialog(QDialog):
             was = self._updating_range
             self._updating_range = True
             try:
+                # Units and mode first: they set the decimals and enable the limits.
+                if state.get("units") in ("a.u.", "kcal/mol"):
+                    self.units_combo.setCurrentText(state["units"])
+                if state.get("range") in ("Symmetric", "Min-Max", "Manual"):
+                    self.range_combo.setCurrentText(state["range"])
+                for key, check in (
+                    ("show_surface", self.show_surface_check),
+                    ("show_extrema", self.show_extrema_check),
+                ):
+                    if isinstance(state.get(key), bool):
+                        check.setChecked(state[key])
                 for key, spin in (
                     ("isovalue", self.isovalue_spin),
                     ("spacing", self.spacing_spin),
                     ("padding", self.padding_spin),
                     ("opacity", self.opacity_spin),
+                    ("range_min", self.min_spin),
+                    ("range_max", self.max_spin),
                 ):
                     if key in state:
                         raw = state[key]
@@ -1146,8 +1177,6 @@ class EspDialog(QDialog):
                             continue
                         if math.isfinite(val):
                             spin.setValue(val)
-                if state.get("units") in ("a.u.", "kcal/mol"):
-                    self.units_combo.setCurrentText(state["units"])
                 if state.get("cmap") in view.COLORMAPS:
                     self.cmap_combo.setCurrentText(state["cmap"])
             finally:

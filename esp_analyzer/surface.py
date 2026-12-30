@@ -11,6 +11,26 @@ from .wavefunction import BOHR_TO_ANGSTROM
 #: Conversion factor from Hartree/e (a.u.) to kcal/mol.
 HARTREE_TO_KCAL = 627.5094740631
 
+#: Upper bound on grid points, rejected before any allocation. The grid itself keeps
+#: one float64 per point; the coordinates are made in blocks.
+MAX_GRID_POINTS = 32_000_000
+
+
+def grid_shape(low, high, spacing):
+    """Points along x, y and z from *low* to at least *high*, or a ValueError."""
+    counts = np.maximum(2.0, np.ceil((high - low) / spacing) + 1.0)
+    if counts.prod() > MAX_GRID_POINTS:
+        raise ValueError(
+            f"The grid would have {counts.prod():,.0f} points; increase the spacing "
+            f"or reduce the padding (limit {MAX_GRID_POINTS:,})."
+        )
+    return tuple(int(n) for n in counts)
+
+
+def grid_positions(low, spacing, shape, index, order="C"):
+    """Coordinates of the grid points with the flat indices *index*."""
+    return low + spacing * np.stack(np.unravel_index(index, shape, order), axis=1)
+
 
 def _outward_gradient_flux(points, faces, wfn):
     """Flux of grad(rho) outward across a closed triangulated component.
@@ -141,24 +161,33 @@ def _core_hole_radius(wfn, center, isovalue):
     return float(radii[above.argmax(axis=0)].max())
 
 
-def _fill_core_holes(rho, points, wfn, isovalue):
+def _fill_core_holes(rho, low, spacing, shape, wfn, isovalue):
     """Raise the density inside the holes of missing ECP cores to *isovalue*.
 
     A hole of about one voxel yields a tiny closed piece that cannot be told from a
-    real surface afterwards, so it must not reach the contour filter.
+    real surface afterwards, so it must not reach the contour filter. *rho* is in
+    Fortran order.
     """
     for index in wfn.missing_cores():
         center = wfn.coords[index]
         radius = _core_hole_radius(wfn, center, isovalue)
         if radius is None:
             continue
+        reach = 1.5 * radius
+        first = np.floor((center - reach - low) / spacing).astype(int)
+        last = np.ceil((center + reach - low) / spacing).astype(int) + 1
+        box = [np.arange(max(0, i), min(n, j)) for i, j, n in zip(first, last, shape)]
+        near = np.ravel_multi_index(np.meshgrid(*box, indexing="ij"), shape, order="F")
+        near = near.ravel()
+        points = grid_positions(low, spacing, shape, near, order="F")
         apart = np.linalg.norm(points - center, axis=1)
-        low = np.flatnonzero((apart <= 1.5 * radius) & (rho < isovalue))
+        inside = (apart <= reach) & (rho[near] < isovalue)
+        near, points = near[inside], points[inside]
         # Inside the hole, the density stays low all the way from the nucleus.
         share = np.linspace(0.0, 1.0, 41)[:, None, None]
-        rays = center + share * (points[low] - center)
+        rays = center + share * (points - center)
         along = wfn.density(rays.reshape(-1, 3)).reshape(len(share), -1)
-        rho[low[(along < isovalue).all(axis=0)]] = 2.0 * isovalue
+        rho[near[(along < isovalue).all(axis=0)]] = 2.0 * isovalue
 
 
 def _reaches_edge(rho, dims, isovalue):
@@ -167,6 +196,28 @@ def _reaches_edge(rho, dims, isovalue):
     return any(
         above.take(side, axis=axis).any() for axis in range(3) for side in (0, -1)
     )
+
+
+def _onto_isosurface(points, wfn, isovalue, spacing):
+    """Move the vertices of the contour (Bohr) onto the isosurface.
+
+    The contour filter interpolates linearly between grid points, but the density decays
+    exponentially: at a spacing of 0.25 Bohr the vertices lie up to 6 % below the
+    isovalue, unevenly, which shifts the ESP and splits its flat extrema. Two Newton
+    steps on ln(rho) along the gradient remove that. A vertex that would leave its voxel
+    is not moved.
+    """
+    moved = points.copy()
+    for _ in range(2):
+        rho, gradient = wfn.gradient(moved)
+        slope = np.einsum("ij,ij->i", gradient, gradient)
+        good = (rho > 0.0) & (slope > 0.0)
+        step = np.zeros_like(rho)
+        step[good] = np.log(isovalue / rho[good]) * rho[good] / slope[good]
+        moved += step[:, None] * gradient
+    far = ~(np.linalg.norm(moved - points, axis=1) <= spacing)
+    moved[far] = points[far]
+    return moved
 
 
 def build_density_surface(
@@ -195,24 +246,23 @@ def build_density_surface(
 
     low = wfn.coords.min(axis=0) - padding
     high = wfn.coords.max(axis=0) + padding
-    dims = np.maximum(2, np.ceil((high - low) / spacing).astype(int) + 1)
+    dims = grid_shape(low, high, spacing)
 
     grid = pv.ImageData(
-        dimensions=tuple(int(d) for d in dims),
+        dimensions=dims,
         spacing=(spacing * BOHR_TO_ANGSTROM,) * 3,
         origin=tuple(float(v) for v in (low * BOHR_TO_ANGSTROM)),
     )
-    points_bohr = np.asarray(grid.points, dtype=float) / BOHR_TO_ANGSTROM
-    total = len(points_bohr)
-    if total == 0:
-        return None
+    total = math.prod(dims)
     rho = np.empty(total, dtype=float)
     chunk_size = max(1000, 1_500_000 // max(1, len(wfn.exponents)))
     for start in range(0, total, chunk_size):
         if stop is not None and stop():
             raise InterruptedError("stopped by the user")
         end = min(total, start + chunk_size)
-        rho[start:end] = wfn.density(points_bohr[start:end])
+        rho[start:end] = wfn.density(
+            grid_positions(low, spacing, dims, np.arange(start, end), order="F")
+        )
         if progress is not None and progress(end / total) is False:
             return None
 
@@ -221,7 +271,7 @@ def build_density_surface(
             f"The rho = {isovalue:g} a.u. isosurface does not fit in the grid with a "
             f"padding of {padding:g} Bohr. Increase the padding."
         )
-    _fill_core_holes(rho, points_bohr, wfn, isovalue)
+    _fill_core_holes(rho, low, spacing, dims, wfn, isovalue)
     grid.point_data["rho"] = rho
     surface = grid.contour([float(isovalue)], scalars="rho")
     if surface.n_points == 0:
@@ -232,7 +282,15 @@ def build_density_surface(
         wfn=wfn,
         isovalue=isovalue,
     )
-    return surface if surface.n_points > 0 else None
+    if surface.n_points == 0:
+        return None
+    if stop is not None and stop():
+        raise InterruptedError("stopped by the user")
+    vertices = np.asarray(surface.points, dtype=float) / BOHR_TO_ANGSTROM
+    surface.points = (
+        _onto_isosurface(vertices, wfn, isovalue, spacing) * BOHR_TO_ANGSTROM
+    )
+    return surface
 
 
 def compute_surface_statistics(surface, values_au):
