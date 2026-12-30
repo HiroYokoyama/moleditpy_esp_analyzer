@@ -26,7 +26,7 @@ MoleditPy plugin for exact quantum-mechanical electrostatic potential (ESP) anal
 
 1. Generate a `.wfn` or `.wfx` file (e.g. `orca_2aim name` for ORCA, `Output=WFN`/`Output=WFX` for Gaussian).
 2. Choose **Analysis ▸ Wavefunction ▸ ESP Analyzer...** in MoleditPy (if you already opened a `.wfn`/`.wfx` file via WFN/WFX Opener, it is loaded automatically).
-3. Click **Open WFN/WFX File...** (if not auto-loaded) and click **Calculate ESP Surface**.
+3. Click **Open WFN/WFX File...** (if not auto-loaded) and click **Calculate ESP**.
 
 ## License
 

@@ -282,6 +282,57 @@ def test_outside_cores_helper():
     assert HARTREE_TO_KCAL == pytest.approx(627.509474, rel=1e-6)
 
 
+def test_inner_wall_of_a_cage_round_an_ecp_ion_is_kept():
+    """Only the density hole of the missing core is left out, not the wall of the cage."""
+    pv = pytest.importorskip("pyvista")
+
+    class Ion:
+        """Shell of an ECP ion (peak at 1.2 bohr) in a spherical cage of 7 bohr."""
+
+        coords = np.zeros((1, 3))
+
+        def missing_cores(self):
+            return [0]
+
+        def density(self, points):
+            r = np.linalg.norm(points, axis=1)
+            shell = 0.15 * (r / 1.2) ** 2 * np.exp(1.0 - (r / 1.2) ** 2)
+            return shell + 0.3 * np.exp(-2.0 * (r - 7.0) ** 2)
+
+        def gradient(self, points):
+            r = np.linalg.norm(points, axis=1)
+            unit = points / np.maximum(r, 1e-9)[:, None]
+            slope = (self.density(points + 1e-5 * unit) - self.density(points)) / 1e-5
+            return self.density(points), slope[:, None] * unit
+
+    iso = 0.01
+    low = -10.0
+    n = 101
+    axis = low + 0.2 * np.arange(n)
+    x, y, z = np.meshgrid(axis, axis, axis, indexing="ij")
+    rho = Ion().density(np.stack([x, y, z], axis=-1).reshape(-1, 3)).reshape(n, n, n)
+    grid = pv.ImageData(
+        dimensions=(n,) * 3,
+        spacing=(0.2 * BOHR_TO_ANGSTROM,) * 3,
+        origin=(low * BOHR_TO_ANGSTROM,) * 3,
+    )
+    grid.point_data["rho"] = rho.ravel(order="F")
+    parts = grid.contour([iso], scalars="rho").connectivity()
+    radius = np.linalg.norm(parts.points, axis=1) / BOHR_TO_ANGSTROM
+    region = np.asarray(parts.point_data["RegionId"])
+    assert len(np.unique(region)) == 4  # hole, ion, inner wall, outer wall
+    keep = outside_cores(
+        np.asarray(parts.points, dtype=float),
+        region,
+        [[0.0, 0.0, 0.0]],
+        wfn=Ion(),
+        isovalue=iso,
+        faces=np.asarray(parts.faces).reshape(-1, 4)[:, 1:],
+    )
+    assert not keep[radius < 0.8].any()
+    assert keep[radius > 0.8].all()
+
+
 def test_benzene_and_water_surface_extrema_no_ripples():
     """Radius-based extrema detection gives 6 Max / 2 Min for benzene and 2 Max / 1 Min for H2O."""
     pytest.importorskip("pyvista")

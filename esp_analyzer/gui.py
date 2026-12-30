@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import PLUGIN_NAME, PLUGIN_VERSION, view
+from . import PLUGIN_NAME, PLUGIN_VERSION, _current_wfn_file, _same_path, view
 from .cube import export_gaussian_cube
 from .esp import (
     ElectrostaticPotential,
@@ -47,6 +48,30 @@ from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
 _SAME_ATOM = 0.01  # Angstrom
+_CANCEL_WAIT = 2000  # ms that Cancel waits for the worker
+_ABANDONED = set()  # cancelled workers that are still running
+
+
+def _abandon(worker):
+    """Let a cancelled worker end on its own; it must not be destroyed while running."""
+    worker.setParent(None)
+    _ABANDONED.add(worker)
+
+    def release():
+        if worker in _ABANDONED:
+            _ABANDONED.discard(worker)
+            worker.deleteLater()
+
+    worker.finished.connect(release)
+    if worker.isFinished():  # it ended before the connection was made
+        release()
+
+
+def atom_names(wfn, indices, limit=4):
+    """Short list such as "Na1, Cl2 (+3 more)"."""
+    names = [f"{wfn.symbols[i] or '?'}{i + 1}" for i in indices]
+    more = f" (+{len(names) - limit} more)" if len(names) > limit else ""
+    return ", ".join(names[:limit]) + more
 
 
 def dropped_file(event):
@@ -257,6 +282,9 @@ class EspWorker(QThread):
                 "isovalue": self._isovalue,
                 "spacing": self._spacing,
                 "padding": self._padding,
+                "bare_atoms": [
+                    int(i) for i in surface.field_data.get("bare_atoms", ())
+                ],
             }
         )
 
@@ -322,14 +350,20 @@ class CubeExportWorker(QThread):
         self.succeeded.emit(self._path)
 
 
-def export_csv(path, stats, extrema, source_name=""):
-    """Write surface statistics and extrema to *path* as CSV."""
+def export_csv(path, stats, extrema, source_name="", parameters=(), notes=()):
+    """Write surface statistics and extrema to *path* as CSV.
+
+    *parameters* are rows (name, value, unit) that say how they were calculated.
+    """
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["# ESP Analyzer Summary"])
         if source_name:
             writer.writerow(["File", source_name])
+        for note in notes:
+            writer.writerow(["Note", note])
         writer.writerow(["Metric", "Value", "Units"])
+        writer.writerows(parameters)
         writer.writerow(["Surface Area", f"{stats['area_ang2']:.4f}", "Angstrom^2"])
         writer.writerow(
             ["Positive Area", f"{stats['pos_area_ang2']:.4f}", "Angstrom^2"]
@@ -391,6 +425,11 @@ class EspDialog(QDialog):
         self._updating_range = False
         self._in_file_dialog = False
         self._closing = False
+        self._host_file = None  # file of MoleditPy when this one was loaded
+        self._hidden = ""  # why the result is not drawn, or ""
+        #: Wavefunction file opened in MoleditPy after the one of this window, or ""
+        self.newer_file = ""
+        self._load_text = ""
         self._last_scale = 1.0
         self.timer = QTimer(self)
         self.timer.setInterval(250)
@@ -417,7 +456,12 @@ class EspDialog(QDialog):
         self.export_button.clicked.connect(self.export_results)
         self.export_cube_button = QPushButton("Export Cube...")
         self.export_cube_button.setEnabled(False)
-        self.export_cube_button.clicked.connect(self.export_cube)
+        cube_menu = QMenu(self.export_cube_button)
+        cube_menu.addAction(
+            "Electrostatic potential...", lambda: self.export_cube("esp")
+        )
+        cube_menu.addAction("Electron density...", lambda: self.export_cube("density"))
+        self.export_cube_button.setMenu(cube_menu)
         self.file_label = QLabel("No wavefunction file loaded.")
         top.addWidget(self.open_button)
         top.addWidget(self.calculate_button)
@@ -546,6 +590,33 @@ class EspDialog(QDialog):
         )
         layout.addWidget(self.table, 1)
 
+        # Everything that a project stores
+        for signal in (
+            *(
+                spin.valueChanged
+                for spin in (
+                    self.isovalue_spin,
+                    self.spacing_spin,
+                    self.padding_spin,
+                    self.min_spin,
+                    self.max_spin,
+                    self.opacity_spin,
+                )
+            ),
+            *(
+                combo.currentIndexChanged
+                for combo in (self.units_combo, self.cmap_combo, self.range_combo)
+            ),
+            self.show_surface_check.toggled,
+            self.show_extrema_check.toggled,
+        ):
+            signal.connect(self._on_option_changed)
+
+    def _on_option_changed(self):
+        """Mark the project as modified if the user changed something it stores."""
+        if not self._updating_range and self.path and not self._hidden:
+            self.context.mark_project_modified()
+
     def dragEnterEvent(self, event):
         if dropped_file(event):
             event.acceptProposedAction()
@@ -611,19 +682,30 @@ class EspDialog(QDialog):
         self._stamp = stamp
         self.path = path
         self.result = None
-        self.calculate_button.setEnabled(True)
+        self._hidden = ""
+        self.newer_file = ""
         self._sync_export_buttons()
         self.table.setRowCount(0)
-        self.summary_label.setText(
+        cores = wfn.missing_cores()
+        ecp_note = (
+            f"\nNo core electrons in the file (ECP): {atom_names(wfn, cores)}. The "
+            "potential uses their effective nuclear charges."
+            if cores
+            else ""
+        )
+        self._load_text = (
             f"Loaded {len(wfn.symbols)} atoms, {len(wfn.occupations)} orbitals, "
             f"{len(wfn.exponents)} primitives ({wfn.all_electrons:.2f} e). "
             "Click Calculate ESP to compute the isosurface."
-            f"{self._electron_note()}"
+            f"{self._electron_note()}{ecp_note}"
         )
+        self._update_summary()
         self.file_label.setText(shortened(os.path.basename(path)))
 
         if load_molecule:
             self._show_molecule(shown)
+            self._name_document(new=not shown)
+        self._host_file = self.context.get_current_file()
         self.timer.start()
         return True
 
@@ -658,6 +740,31 @@ class EspDialog(QDialog):
         finally:
             self.opening = False
 
+    def _name_document(self, new):
+        """Give the document the name of the file and its molecule as first undo state.
+
+        A project or a structure file keeps its name, and no undo step is lost.
+        """
+        current = self.context.get_current_file()
+        if new or not current or _current_wfn_file(self.context):
+            self.context.set_current_file(self.path)
+        host = self.context.get_main_window()
+        if host is None:
+            return
+        edits = host.edit_actions_manager
+        if new:
+            edits.reset_history()
+            host.set_has_unsaved_changes(False)
+        elif (
+            _same_path(current, self.path)
+            and len(edits.undo_stack) <= 1
+            and not edits.redo_stack
+        ):
+            unsaved = host.state_manager.has_unsaved_changes
+            edits.reset_history()
+            host.set_has_unsaved_changes(unsaved)
+        host.state_manager.update_window_title()
+
     def is_shown(self):
         """Whether MoleditPy still shows the molecule of the loaded file."""
         return self.wfn is not None and same_geometry(
@@ -665,12 +772,37 @@ class EspDialog(QDialog):
         )
 
     def follow_host(self):
-        """Drop the results of a replaced molecule; restore a cleared overlay."""
+        """Hide the result while it does not belong to what MoleditPy shows."""
         if self.wfn is None:
             self.timer.stop()
             return
-        if not self.is_shown():
-            self._forget_file("Another molecule is shown; ESP results cleared.")
+        current = _current_wfn_file(self.context)
+        if current and _same_path(current, self.path):
+            self.newer_file = ""
+        elif current and not _same_path(current, self._host_file):
+            self.newer_file = current
+        name = os.path.basename(self.path)
+        if self.newer_file:
+            newer = os.path.basename(self.newer_file)
+            hidden = (
+                f"Hidden: this result belongs to {name}, but {newer} is open. Choose "
+                f"ESP Analyzer in the menu again to load {newer}."
+            )
+        elif not self.is_shown():
+            hidden = (
+                f"Hidden: the molecule shown differs from the geometry of {name}. "
+                "Undo the change to see the result again."
+            )
+        else:
+            hidden = ""
+        if hidden != self._hidden:
+            self._hidden = hidden
+            view.clear_all(self.context.plotter)
+            self._update_summary()
+            self._sync_export_buttons()
+            if hidden:
+                self.context.show_status_message(f"ESP Analyzer: {hidden}")
+            self._redraw()
         elif self._overlay_is_missing():
             self._redraw()
 
@@ -684,7 +816,8 @@ class EspDialog(QDialog):
         self.result = None
         self._molecule = None
         self._stamp = None
-        self.calculate_button.setEnabled(False)
+        self._hidden = ""
+        self.newer_file = ""
         self._sync_export_buttons()
         self.table.setRowCount(0)
         self.file_label.setText("No wavefunction file loaded.")
@@ -706,7 +839,7 @@ class EspDialog(QDialog):
 
     def _overlay_is_missing(self):
         """Whether MoleditPy removed actors that should be shown, by redrawing."""
-        if self.result is None or self.context.plotter is None:
+        if self.result is None or self._hidden or self.context.plotter is None:
             return False
         wanted = []
         if self.show_surface_check.isChecked():
@@ -734,7 +867,7 @@ class EspDialog(QDialog):
         return current != used
 
     def _sync_export_buttons(self):
-        """CSV needs a current result; cube export recomputes from the wfn.
+        """CSV needs a current result; the others need the molecule of the file.
 
         A stale surface result therefore blocks only the CSV export. Cube
         export uses the current spacing/padding (the isovalue is irrelevant
@@ -745,11 +878,14 @@ class EspDialog(QDialog):
         self.export_button.setEnabled(
             self.result is not None and not stale and not busy
         )
-        self.export_cube_button.setEnabled(self.wfn is not None and not busy)
+        ready = self.wfn is not None and not self._hidden and not busy
+        self.calculate_button.setEnabled(ready)
+        self.export_cube_button.setEnabled(ready)
 
     def _mark_stale(self):
         """Block CSV export and warn when parameters no longer match."""
         self._sync_export_buttons()
+        self._update_summary()
         if self._result_is_stale():
             self.context.show_status_message(
                 "ESP Analyzer: parameters changed; shown results are stale "
@@ -759,14 +895,16 @@ class EspDialog(QDialog):
 
     def calculate(self):
         """Start background ESP calculation."""
-        if self.wfn is None or not self._reload_if_rewritten():
+        if self.wfn is None:
+            return
+        self.follow_host()
+        if self._hidden or not self._reload_if_rewritten():
             return
         self._cancel_worker()
         isovalue = self.isovalue_spin.value()
         spacing = self.spacing_spin.value()
         padding = self.padding_spin.value()
 
-        self.calculate_button.setEnabled(False)
         worker = EspWorker(self.wfn, isovalue, spacing, padding, self)
         self._worker = worker
         self._sync_export_buttons()
@@ -821,10 +959,11 @@ class EspDialog(QDialog):
                     pass
             if worker.isRunning():
                 worker.requestInterruption()
-                worker.wait()
-            worker.deleteLater()
+            if worker.isRunning() and not worker.wait(_CANCEL_WAIT):
+                _abandon(worker)
+            else:
+                worker.deleteLater()
         self._close_progress()
-        self.calculate_button.setEnabled(self.wfn is not None)
         self._sync_export_buttons()
 
     def _on_progress(self, stage, percent):
@@ -868,7 +1007,6 @@ class EspDialog(QDialog):
             return
         self._worker = None
         self._close_progress()
-        self.calculate_button.setEnabled(self.wfn is not None)
         self._sync_export_buttons()
 
     def _use_kcal(self):
@@ -939,12 +1077,41 @@ class EspDialog(QDialog):
         note = missing_electrons_note(self.wfn) if self.wfn is not None else ""
         return f"\n{note}" if note else ""
 
-    def _populate_results(self):
-        if self.result is None:
+    def _bare_note(self):
+        """A sentence about ECP ions that the surface does not enclose, or ""."""
+        bare = self.result.get("bare_atoms") if self.result else None
+        if not bare:
+            return ""
+        return (
+            f"Warning: the surface does not enclose {atom_names(self.wfn, bare)}: the "
+            "file holds (almost) no electrons there, only the charge left by the ECP. "
+            "Area, V_max and the statistics are not those of the whole molecule. Use an "
+            "all-electron basis set or a .wfx file with core density (EDF)."
+        )
+
+    def _update_summary(self):
+        """Fill the summary with the state of the file or of the result."""
+        if self.wfn is None:
             return
+        text = self._load_text
+        if self.result is not None:
+            text = self._statistics_text()
+            if self._bare_note():
+                text += f"\n{self._bare_note()}"
+            if self._result_is_stale():
+                text += (
+                    "\nThe parameters above were changed since. Click Calculate ESP to "
+                    "use them."
+                )
+        if self._hidden:
+            text = f"{self._hidden}\n{text}"
+        self.summary_label.setText(text)
+
+    def _statistics_text(self):
         stats = self.result["stats"]
-        extrema = self.result["extrema"]
-        self.summary_label.setText(
+        return (
+            f"ρ = {self.result['isovalue']:g} a.u., spacing "
+            f"{self.result['spacing']:g} Bohr, padding {self.result['padding']:g} Bohr\n"
             f"Area: {stats['area_ang2']:.2f} Å² "
             f"(+{stats['pos_area_ang2']:.2f} / -{stats['neg_area_ang2']:.2f})  |  "
             f"V_min: {stats['v_min_au']:.4f} a.u. ({stats['v_min_kcal']:.2f} kcal/mol)  |  "
@@ -954,6 +1121,12 @@ class EspDialog(QDialog):
             f"ν: {stats['nu']:.4f}  |  Π: {stats['pi_au']:.4f} a.u."
             f"{self._electron_note()}"
         )
+
+    def _populate_results(self):
+        if self.result is None:
+            return
+        extrema = self.result["extrema"]
+        self._update_summary()
         self.table.setRowCount(len(extrema))
         for row, item in enumerate(extrema):
             cells = [
@@ -971,7 +1144,7 @@ class EspDialog(QDialog):
     def _redraw(self):
         if self._updating_range or self.result is None or self.context.plotter is None:
             return
-        if not self.is_shown():
+        if self._hidden or not self.is_shown():
             return
         plotter = self.context.plotter
         if self.show_surface_check.isChecked():
@@ -1043,13 +1216,24 @@ class EspDialog(QDialog):
                 result["stats"],
                 result["extrema"],
                 os.path.basename(source_path),
+                parameters=(
+                    ("Isovalue (rho)", f"{result['isovalue']:g}", "a.u."),
+                    ("Grid spacing", f"{result['spacing']:g}", "Bohr"),
+                    ("Padding", f"{result['padding']:g}", "Bohr"),
+                    ("Plugin version", PLUGIN_VERSION, ""),
+                ),
+                notes=[
+                    note
+                    for note in (self._electron_note().strip(), self._bare_note())
+                    if note
+                ],
             )
         except OSError as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return
         self.context.show_status_message(f"Wrote {path}")
 
-    def export_cube(self):
+    def export_cube(self, kind="esp"):
         """Export the ESP or electron-density 3D grid as a Gaussian .cube file.
 
         The grid is recomputed with the current spacing/padding, so a stale
@@ -1066,7 +1250,8 @@ class EspDialog(QDialog):
                 "available when it finishes."
             )
             return
-        if not self._reload_if_rewritten():
+        self.follow_host()
+        if self._hidden or not self._reload_if_rewritten():
             return
         wfn = self.wfn
         source_path = self.path
@@ -1076,15 +1261,13 @@ class EspDialog(QDialog):
             if source_path
             else "molecule"
         )
-        esp_filter = "ESP Cube (*.cube)"
-        rho_filter = "Electron Density Cube (*.cube)"
         self._in_file_dialog = True
         try:
-            path, selected = QFileDialog.getSaveFileName(
+            path, _ = QFileDialog.getSaveFileName(
                 self,
-                "Export Gaussian Cube",
-                os.path.join(default_dir, f"{stem}_esp.cube"),
-                f"{esp_filter};;{rho_filter}",
+                "Export ESP Cube" if kind == "esp" else "Export Electron Density Cube",
+                os.path.join(default_dir, f"{stem}_{kind}.cube"),
+                "Gaussian cube files (*.cube)",
             )
         finally:
             self._in_file_dialog = False
@@ -1096,8 +1279,6 @@ class EspDialog(QDialog):
                 "available when it finishes."
             )
             return
-        kind = "density" if selected == rho_filter else "esp"
-        self.calculate_button.setEnabled(False)
         worker = CubeExportWorker(
             path,
             wfn,
@@ -1124,6 +1305,8 @@ class EspDialog(QDialog):
     def state_for_project(self):
         """Serializable state for MoleditPy project files."""
         if not self.isVisible() or not self.path or not self.is_shown():
+            return {}
+        if self.newer_file:  # the document is that of another file
             return {}
         return {
             "wfn": self.path,
