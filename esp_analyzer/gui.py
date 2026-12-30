@@ -196,6 +196,11 @@ class EspWorker(QThread):
     def _stopped(self):
         return self._stop_event.is_set()
 
+    def _advance(self, stage, fraction):
+        """Report the progress; False once the user has cancelled."""
+        self.progress.emit(stage, int(100 * fraction))  # returns True in PySide6
+        return not self._stopped()
+
     def run(self):
         try:
             self.progress.emit("Building electron-density isosurface...", 0)
@@ -204,11 +209,8 @@ class EspWorker(QThread):
                 isovalue=self._isovalue,
                 spacing=self._spacing,
                 padding=self._padding,
-                progress=lambda frac: (
-                    self.progress.emit(
-                        "Building electron-density isosurface...", int(100 * frac)
-                    )
-                    or not self._stopped()
+                progress=lambda frac: self._advance(
+                    "Building electron-density isosurface...", frac
                 ),
                 stop=self._stopped,
             )
@@ -229,11 +231,8 @@ class EspWorker(QThread):
             workers = max(1, min(4, (os.cpu_count() or 2) - 1))
             values_au = potential.evaluate(
                 points_bohr,
-                progress=lambda frac: (
-                    self.progress.emit(
-                        "Evaluating electrostatic potential...", int(100 * frac)
-                    )
-                    or not self._stopped()
+                progress=lambda frac: self._advance(
+                    "Evaluating electrostatic potential...", frac
                 ),
                 workers=workers,
             )
@@ -286,6 +285,11 @@ class CubeExportWorker(QThread):
     def _stopped(self):
         return self._stop_event.is_set()
 
+    def _advance(self, stage, fraction):
+        """Report the progress; False once the user has cancelled."""
+        self.progress.emit(stage, int(100 * fraction))  # returns True in PySide6
+        return not self._stopped()
+
     def run(self):
         label = (
             "Exporting ESP cube..."
@@ -302,9 +306,7 @@ class CubeExportWorker(QThread):
                 padding=self._padding,
                 kind=self._kind,
                 source_name=self._source_name,
-                progress=lambda frac: (
-                    self.progress.emit(label, int(100 * frac)) or not self._stopped()
-                ),
+                progress=lambda frac: self._advance(label, frac),
                 stop=self._stopped,
                 workers=workers,
             )

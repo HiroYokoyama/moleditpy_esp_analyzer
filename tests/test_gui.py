@@ -12,12 +12,19 @@ pytest.importorskip("PySide6")
 pytest.importorskip("rdkit")
 pv = pytest.importorskip("pyvista")
 
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 
 import esp_analyzer as plugin
 from esp_analyzer import view
-from esp_analyzer.gui import EspDialog, export_csv, shortened
+from esp_analyzer.gui import (
+    CubeExportWorker,
+    EspDialog,
+    EspWorker,
+    export_csv,
+    shortened,
+)
 from esp_analyzer.surface import HARTREE_TO_KCAL
+from esp_analyzer.wavefunction import read_wfn
 
 SAMPLES = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -862,3 +869,40 @@ def test_summary_warns_about_missing_electrons(context, tmp_path):
     assert "Area" in window.summary_label.text()
     assert "9.47 electrons, not a whole number" in window.summary_label.text()
     window.close()
+
+
+def _cancel_midway(worker, stage):
+    """Run *worker*, cancel it at its first step in *stage*; the later percentages."""
+    later = []
+
+    def on_progress(text, percent):
+        if worker._stopped():
+            later.append(percent)
+        elif stage in text and percent > 0:
+            worker.requestInterruption()
+
+    finished = []
+    worker.progress.connect(on_progress, Qt.ConnectionType.DirectConnection)
+    worker.succeeded.connect(finished.append, Qt.ConnectionType.DirectConnection)
+    worker.start()
+    assert worker.wait(60000)
+    assert worker._stopped(), "the stage was never reached"
+    assert finished == []
+    return later
+
+
+def test_cancel_stops_the_evaluation_of_the_potential(qapp):
+    wfn = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    worker = EspWorker(wfn, 0.001, 0.6, 6.0)
+    assert _cancel_midway(worker, "Evaluating electrostatic potential") == []
+
+
+@pytest.mark.parametrize("kind", ["esp", "density"])
+def test_cancelled_cube_worker_keeps_the_old_file(qapp, tmp_path, kind):
+    wfn = read_wfn(os.path.join(SAMPLES, "benzene.wfn"))
+    path = tmp_path / "old.cube"
+    path.write_text("old", encoding="utf-8")
+    worker = CubeExportWorker(str(path), wfn, 1.0, 5.0, kind)
+    assert _cancel_midway(worker, "Exporting") == []
+    assert path.read_text(encoding="utf-8") == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["old.cube"]
