@@ -509,7 +509,7 @@ class EspDialog(QDialog):
         self.show_surface_check.setChecked(True)
         self.show_surface_check.toggled.connect(self._redraw)
         self.show_extrema_check = QCheckBox("Show extrema markers")
-        self.show_extrema_check.setChecked(True)
+        self.show_extrema_check.setChecked(False)
         self.show_extrema_check.toggled.connect(self._redraw)
 
         vis_row1.addWidget(self.show_surface_check)

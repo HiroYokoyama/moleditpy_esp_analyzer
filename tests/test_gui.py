@@ -169,6 +169,10 @@ def test_full_esp_workflow_and_controls(context, tmp_path):
 
     assert window.result is not None
     assert view.ACTOR_SURFACE in context.plotter.actors
+    # The extrema are in the table; their markers are shown on request.
+    assert view.ACTOR_MAXIMA not in context.plotter.actors
+    assert view.ACTOR_MINIMA not in context.plotter.actors
+    window.show_extrema_check.setChecked(True)
     assert view.ACTOR_MAXIMA in context.plotter.actors
     assert view.ACTOR_MINIMA in context.plotter.actors
     # Chemical ESP convention: Max (positive) = blue, Min (negative) = red
@@ -709,6 +713,7 @@ def _benzene():
 def test_overlay_returns_after_host_redraw(context):
     """MoleditPy clears the 3D view when, for example, the style changes."""
     window = _calculated_water(context)
+    window.show_extrema_check.setChecked(True)
     context.draw_molecule_3d(context.current_molecule)
     assert view.ACTOR_SURFACE not in context.plotter.actors
     assert window.timer.isActive()
@@ -852,7 +857,7 @@ def test_project_keeps_color_range_and_checkboxes(context):
     first.range_combo.setCurrentText("Manual")
     first.min_spin.setValue(-20.0)
     first.max_spin.setValue(30.0)
-    first.show_extrema_check.setChecked(False)
+    first.show_extrema_check.setChecked(True)
     state = json.loads(json.dumps(first.state_for_project()))
     first.close()
 
@@ -863,7 +868,7 @@ def test_project_keeps_color_range_and_checkboxes(context):
     assert (second.min_spin.value(), second.max_spin.value()) == (-20.0, 30.0)
     assert second.min_spin.isEnabled() and second.max_spin.isEnabled()
     assert second.show_surface_check.isChecked()
-    assert not second.show_extrema_check.isChecked()
+    assert second.show_extrema_check.isChecked()
     second.close()
 
     # Projects of older versions, and unusable values, keep the defaults.
@@ -875,7 +880,7 @@ def test_project_keeps_color_range_and_checkboxes(context):
         assert third.range_combo.currentText() == "Symmetric"
         assert not third.min_spin.isEnabled()
         assert third.show_surface_check.isChecked()
-        assert third.show_extrema_check.isChecked()
+        assert not third.show_extrema_check.isChecked()
     third.close()
 
 
@@ -1172,7 +1177,7 @@ def test_display_options_mark_the_project_as_modified(context):
         lambda: window.opacity_spin.setValue(0.4),
         lambda: window.cmap_combo.setCurrentText("viridis"),
         lambda: window.units_combo.setCurrentText("kcal/mol"),
-        lambda: window.show_extrema_check.setChecked(False),
+        lambda: window.show_extrema_check.setChecked(True),
         lambda: window.range_combo.setCurrentText("Manual"),
         lambda: window.min_spin.setValue(-7.0),
         lambda: window.isovalue_spin.setValue(0.002),
