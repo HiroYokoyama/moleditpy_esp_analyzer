@@ -32,7 +32,11 @@ from PySide6.QtWidgets import (
 
 from . import PLUGIN_NAME, PLUGIN_VERSION, view
 from .cube import export_gaussian_cube
-from .esp import ElectrostaticPotential, validate_wavefunction
+from .esp import (
+    ElectrostaticPotential,
+    missing_electrons_note,
+    validate_wavefunction,
+)
 from .surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
@@ -612,6 +616,7 @@ class EspDialog(QDialog):
             f"Loaded {len(wfn.symbols)} atoms, {len(wfn.occupations)} orbitals, "
             f"{len(wfn.exponents)} primitives ({wfn.all_electrons:.2f} e). "
             "Click Calculate ESP to compute the isosurface."
+            f"{self._electron_note()}"
         )
         self.file_label.setText(shortened(os.path.basename(path)))
 
@@ -927,6 +932,11 @@ class EspDialog(QDialog):
         finally:
             self._updating_range = was
 
+    def _electron_note(self):
+        """A line for the summary if the file lacks electrons, else ""."""
+        note = missing_electrons_note(self.wfn) if self.wfn is not None else ""
+        return f"\n{note}" if note else ""
+
     def _populate_results(self):
         if self.result is None:
             return
@@ -940,6 +950,7 @@ class EspDialog(QDialog):
             f"V_mean: {stats['v_mean_au']:.4f} a.u.  |  "
             f"σ²_tot: {stats['sigma_tot_sq_au2']:.3e} a.u.²  |  "
             f"ν: {stats['nu']:.4f}  |  Π: {stats['pi_au']:.4f} a.u."
+            f"{self._electron_note()}"
         )
         self.table.setRowCount(len(extrema))
         for row, item in enumerate(extrema):

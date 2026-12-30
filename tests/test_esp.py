@@ -972,3 +972,22 @@ def test_surface_agrees_with_multiwfn(name, area, v_min, v_max, pi):
     assert stats["v_min_au"] == pytest.approx(v_min, abs=6e-5)
     assert stats["v_max_au"] == pytest.approx(v_max, abs=6e-5)
     assert stats["pi_au"] == pytest.approx(pi, rel=1e-3)
+
+
+def test_missing_electrons_are_reported():
+    """A file without all occupied orbitals gives the molecule a false charge."""
+    from esp_analyzer.esp import missing_electrons_note
+
+    for name in sorted(os.listdir(SAMPLES)):
+        if name.endswith((".wfn", ".wfx")):
+            assert missing_electrons_note(read_wfn(os.path.join(SAMPLES, name))) == ""
+
+    wfn = read_wfn(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    wfn.occupations[-1] = 1.46997
+    assert "9.47 electrons, not a whole number" in missing_electrons_note(wfn)
+    wfn.occupations[-1] = 0.0
+    assert missing_electrons_note(wfn) == ""  # a .wfn file states no number
+    wfn.alpha_electrons = wfn.beta_electrons = 5.0
+    assert "8.00 electrons, but the file states 10" in missing_electrons_note(wfn)
+    far = ElectrostaticPotential(wfn).evaluate([[500.0, 0.0, 0.0]])[0]
+    assert far * 500.0 == pytest.approx(2.0, abs=0.01)

@@ -26,6 +26,8 @@ _TAYLOR = 6
 _BLOCK = 60_000
 #: Relaxed MP2 and CI densities have natural occupations slightly below zero.
 _LOWEST_OCCUPATION = -0.1
+#: The occupations of a complete file add up to the number of electrons this closely.
+_WHOLE_ELECTRONS = 0.05
 
 
 def _boys_table(order):
@@ -103,6 +105,25 @@ def _indices(order):
         for v in range(n + 1)
         for t in range(n - v + 1)
     ]
+
+
+def missing_electrons_note(wfn):
+    """Say that the orbitals do not hold all electrons of the molecule, or return "".
+
+    Some programs write only a part of the natural orbitals of a correlated density.
+    """
+    total = wfn.electrons
+    stated = round(total)
+    said = "not a whole number"
+    if wfn.alpha_electrons is not None and wfn.beta_electrons is not None:
+        stated = wfn.alpha_electrons + wfn.beta_electrons
+        said = f"but the file states {stated:g}"
+    if abs(total - stated) <= _WHOLE_ELECTRONS:
+        return ""
+    return (
+        f"Warning: the orbitals hold {total:.2f} electrons, {said}. The file may lack "
+        "occupied orbitals; the potential then contains a false charge."
+    )
 
 
 def validate_wavefunction(wfn):

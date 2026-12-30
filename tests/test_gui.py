@@ -844,3 +844,21 @@ def test_project_keeps_color_range_and_checkboxes(context):
         assert third.show_surface_check.isChecked()
         assert third.show_extrema_check.isChecked()
     third.close()
+
+
+def test_summary_warns_about_missing_electrons(context, tmp_path):
+    with open(os.path.join(SAMPLES, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        head, tail = handle.read().rsplit("2.00000000", 1)
+    path = tmp_path / "part.wfn"
+    path.write_text(head + "1.46997463" + tail, encoding="utf-8")
+    window = EspDialog(context)
+    window.show()
+    assert window.load_file(str(path))
+    assert "9.47 electrons, not a whole number" in window.summary_label.text()
+    window.spacing_spin.setValue(0.6)
+    window.calculate()
+    assert window._worker.wait(30000)
+    QCoreApplication.processEvents()
+    assert "Area" in window.summary_label.text()
+    assert "9.47 electrons, not a whole number" in window.summary_label.text()
+    window.close()
