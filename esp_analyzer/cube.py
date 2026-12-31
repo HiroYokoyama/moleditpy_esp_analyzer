@@ -9,7 +9,7 @@ import numpy as np
 
 from . import PLUGIN_VERSION
 from .esp import ElectrostaticPotential
-from .surface import grid_positions, grid_shape
+from .surface import density_grid, grid_positions, grid_shape
 from .wavefunction import _ELEMENTS
 
 #: Points whose potential is evaluated at once in a cube export.
@@ -181,10 +181,10 @@ def export_gaussian_cube(
     high = wfn.coords.max(axis=0) + padding
     low = _choose_grid_origin(base_low, spacing, wfn.coords)
     shape = grid_shape(low, high, spacing)
-    total = math.prod(shape)
-    values = np.empty(total, dtype=float)
 
     if kind == "esp":
+        total = math.prod(shape)
+        values = np.empty(total, dtype=float)
         potential = ElectrostaticPotential(wfn, stop=stop)
         for start in range(0, total, _ESP_BLOCK):
             end = min(total, start + _ESP_BLOCK)
@@ -205,16 +205,9 @@ def export_gaussian_cube(
         charges = potential.charges
         comment1 = f"ESP Analyzer (v{PLUGIN_VERSION}) - Electrostatic Potential (a.u.)"
     else:
-        chunk_size = max(1000, 1_500_000 // max(1, len(wfn.exponents)))
-        for start in range(0, total, chunk_size):
-            if stop is not None and stop():
-                raise InterruptedError("stopped by the user")
-            end = min(total, start + chunk_size)
-            values[start:end] = wfn.density(
-                grid_positions(low, spacing, shape, np.arange(start, end))
-            )
-            if progress is not None and progress(end / total) is False:
-                return False
+        values = density_grid(wfn, low, spacing, shape, progress, stop)
+        if values is None:
+            return False
         charges = ElectrostaticPotential._nuclear_charges(wfn)
         comment1 = f"ESP Analyzer (v{PLUGIN_VERSION}) - Electron Density (a.u.)"
 

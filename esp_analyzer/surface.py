@@ -6,7 +6,8 @@ import math
 
 import numpy as np
 
-from .wavefunction import BOHR_TO_ANGSTROM
+from .results import Results
+from .wavefunction import BOHR_TO_ANGSTROM, WfnError, evaluate_blocks
 
 #: Conversion factor from Hartree/e (a.u.) to kcal/mol.
 HARTREE_TO_KCAL = 627.5094740631
@@ -33,6 +34,32 @@ def grid_shape(low, high, spacing):
 def grid_positions(low, spacing, shape, index, order="C"):
     """Coordinates of the grid points with the flat indices *index*."""
     return low + spacing * np.stack(np.unravel_index(index, shape, order), axis=1)
+
+
+def density_grid(wfn, low, spacing, shape, progress=None, stop=None):
+    """Density on a grid from *low* in steps of *spacing* (Bohr), as a 3D array.
+
+    None if *progress(fraction)* returned False; InterruptedError if *stop()* is True.
+    """
+    axes = [start + spacing * np.arange(n) for start, n in zip(low, shape)]
+    rho = np.empty(shape)
+    halted = []
+
+    def job(block):
+        part = [axis[which] for axis, which in zip(axes, block)]
+        rho[block] = wfn.block_density(*part).reshape([len(axis) for axis in part])
+
+    def report(fraction):
+        if progress is not None and progress(fraction) is False:
+            halted.append(True)
+
+    def cancelled():
+        return bool(halted) or (stop is not None and stop())
+
+    finished = evaluate_blocks(shape, job, report, cancelled)
+    if stop is not None and stop():
+        raise InterruptedError("stopped by the user")
+    return rho if finished and not halted else None
 
 
 def _outward_gradient_flux(points, faces, wfn):
@@ -299,18 +326,10 @@ def build_density_surface(
         spacing=(spacing * BOHR_TO_ANGSTROM,) * 3,
         origin=tuple(float(v) for v in (low * BOHR_TO_ANGSTROM)),
     )
-    total = math.prod(dims)
-    rho = np.empty(total, dtype=float)
-    chunk_size = max(1000, 1_500_000 // max(1, len(wfn.exponents)))
-    for start in range(0, total, chunk_size):
-        if stop is not None and stop():
-            raise InterruptedError("stopped by the user")
-        end = min(total, start + chunk_size)
-        rho[start:end] = wfn.density(
-            grid_positions(low, spacing, dims, np.arange(start, end), order="F")
-        )
-        if progress is not None and progress(end / total) is False:
-            return None
+    density = density_grid(wfn, low, spacing, dims, progress, stop)
+    if density is None:
+        return None
+    rho = density.ravel(order="F")
 
     if _reaches_edge(rho, dims, isovalue):
         raise ValueError(
@@ -530,3 +549,49 @@ def find_surface_extrema(surface, values_au, wfn=None, merge_radius=0.8):
         }
 
     return [_entry("Max", i) for i in kept_max] + [_entry("Min", i) for i in kept_min]
+
+
+def to_results(wfn, result, data):
+    """The Results that hold *result* and what JSON knows of the window, *data*."""
+    data = {**data, "bare_atoms": [int(k) for k in result.get("bare_atoms", ())]}
+    for key in ("isovalue", "spacing", "padding"):
+        data[key] = float(result[key])
+    surface = result["surface"]
+    arrays = {
+        "points": np.asarray(surface.points, dtype=float),
+        "faces": np.asarray(surface.faces, dtype=int).reshape(-1, 4)[:, 1:],
+        "values": np.asarray(result["values_au"], dtype=float),
+    }
+    return Results({"wfn": wfn}, arrays, data, result.get("version", ""))
+
+
+def from_results(results):
+    """The result of a result file as the window needs it; WfnError if damaged."""
+    import pyvista as pv
+
+    points = results.array("points", None, 3)
+    faces = results.array("faces", None, 3).astype(int)
+    values = results.array("values", len(points))
+    if not len(points) or not len(faces) or faces.min() < 0:
+        raise WfnError("The result file is damaged: faces.")
+    if faces.max() >= len(points):
+        raise WfnError("The result file is damaged: faces.")
+    try:
+        numbers = {
+            key: float(results.data[key]) for key in ("isovalue", "spacing", "padding")
+        }
+        bare = [int(k) for k in results.data["bare_atoms"]]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WfnError("The result file is damaged.") from exc
+    if any(not 0 <= k < len(results.wfn.symbols) for k in bare):
+        raise WfnError("The result file is damaged: atoms.")
+    surface = pv.PolyData(points, np.insert(faces, 0, 3, axis=1).ravel())
+    return {
+        "surface": surface,
+        "values_au": values,
+        "stats": compute_surface_statistics(surface, values),
+        "extrema": find_surface_extrema(surface, values, wfn=results.wfn),
+        "bare_atoms": bare,
+        "version": results.version,
+        **numbers,
+    }

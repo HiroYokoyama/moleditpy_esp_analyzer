@@ -68,7 +68,11 @@ def _open_window(context, auto_load=False):
     window.activateWindow()
     if auto_load:
         current = _current_wfn_file(context) or window.newer_file
-        if current and not _same_path(current, window.path):
+        if (
+            current
+            and not _same_path(current, window.path)
+            and not _same_path(current, window.results_for)
+        ):
             window.load_file(current)
     return window
 
