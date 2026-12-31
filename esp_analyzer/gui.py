@@ -38,15 +38,24 @@ from .esp import (
     missing_electrons_note,
     validate_wavefunction,
 )
+from .results import (
+    is_result_file,
+    load_results,
+    save_results,
+)
+from .results_button import ResultsButton
 from .surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
     compute_surface_statistics,
     find_surface_extrema,
+    from_results,
+    to_results,
 )
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
+_RESULTS = "ESP Analyzer"
 _SAME_ATOM = 0.01  # Angstrom
 _CANCEL_WAIT = 2000  # ms that Cancel waits for the worker
 _ABANDONED = set()  # cancelled workers that are still running
@@ -282,6 +291,7 @@ class EspWorker(QThread):
                 "isovalue": self._isovalue,
                 "spacing": self._spacing,
                 "padding": self._padding,
+                "version": PLUGIN_VERSION,
                 "bare_atoms": [
                     int(i) for i in surface.field_data.get("bare_atoms", ())
                 ],
@@ -429,6 +439,7 @@ class EspDialog(QDialog):
         self._hidden = ""  # why the result is not drawn, or ""
         #: Wavefunction file opened in MoleditPy after the one of this window, or ""
         self.newer_file = ""
+        self.results_for = None  # the file that the host had open with these results
         self._load_text = ""
         self._last_scale = 1.0
         self.timer = QTimer(self)
@@ -467,6 +478,10 @@ class EspDialog(QDialog):
         top.addWidget(self.calculate_button)
         top.addWidget(self.export_button)
         top.addWidget(self.export_cube_button)
+        self.results_button = ResultsButton(
+            self, PLUGIN_NAME, "esp", self.load_file, self.context.show_status_message
+        )
+        top.addWidget(self.results_button)
         top.addWidget(self.file_label, 1)
         layout.addLayout(top)
 
@@ -642,15 +657,38 @@ class EspDialog(QDialog):
         if path and self.isVisible():
             self.load_file(path)
 
+    def is_busy(self):
+        return self._worker is not None
+
+    def results_writer(self):
+        """A function that saves the present result to a path, or None."""
+        wfn, result = self.wfn, self.result
+        if wfn is None or result is None:
+            return None
+        used = {key: result[key] for key in ("isovalue", "spacing", "padding")}
+        data = {"settings": {**self._options(), **used}}
+
+        def write(path):
+            save_results(path, _RESULTS, to_results(wfn, result, data))
+            if self.wfn is wfn and _same_path(path, self.path):
+                self._stamp = file_stamp(path)
+
+        return write
+
     def load_file(self, path, load_molecule=True):
-        """Read a .wfn/.wfx file and display its molecule in MoleditPy.
+        """Read a .wfn/.wfx or result file and display its molecule in MoleditPy.
 
         Without *load_molecule* the file must belong to the molecule already shown.
         """
         stamp = file_stamp(path)  # before reading, to notice a write meanwhile
+        saved = result = None
         try:
-            wfn = read_wfn(path)
+            if is_result_file(path):
+                saved = load_results(path, _RESULTS)
+            wfn = read_wfn(path) if saved is None else saved.wfn
             validate_wavefunction(wfn)
+            if saved is not None:
+                result = from_results(saved)
         except IndexError:
             # Out-of-range primitive type numbers fail inside the shared
             # reader while building powers; present it cleanly here.
@@ -660,7 +698,7 @@ class EspDialog(QDialog):
                 "The file has functions beyond g, which are not supported.",
             )
             return False
-        except (OSError, WfnError) as exc:
+        except (OSError, WfnError, MemoryError) as exc:
             QMessageBox.warning(self, PLUGIN_NAME, str(exc))
             return False
 
@@ -706,7 +744,12 @@ class EspDialog(QDialog):
             self._show_molecule(shown)
             self._name_document(new=not shown)
         self._host_file = self.context.get_current_file()
+        # The host may still show the wavefunction file; the results belong to it.
+        self.results_for = None if saved is None else self._host_file
         self.timer.start()
+        if saved is not None:
+            self._take_options(saved.options())
+            self._apply_result(result)
         return True
 
     def _prepare_host_for_new_file(self):
@@ -746,7 +789,9 @@ class EspDialog(QDialog):
         A project or a structure file keeps its name, and no undo step is lost.
         """
         current = self.context.get_current_file()
-        if new or not current or _current_wfn_file(self.context):
+        if not is_result_file(self.path) and (
+            new or not current or _current_wfn_file(self.context)
+        ):
             self.context.set_current_file(self.path)
         host = self.context.get_main_window()
         if host is None:
@@ -979,7 +1024,6 @@ class EspDialog(QDialog):
         self._sync_range_controls()
         self._populate_results()
         self._redraw()
-        self.context.mark_project_modified()
         self.context.show_status_message(
             f"ESP Analyzer: V_min = {result['stats']['v_min_au']:.4f} a.u., "
             f"V_max = {result['stats']['v_max_au']:.4f} a.u."
@@ -990,6 +1034,7 @@ class EspDialog(QDialog):
         if self._worker is None or self.sender() is not self._worker:
             return
         self._apply_result(result)
+        self.context.mark_project_modified()
 
     def _on_cube_succeeded(self, path):
         if self._worker is None or self.sender() is not self._worker:
@@ -1308,8 +1353,10 @@ class EspDialog(QDialog):
             return {}
         if self.newer_file:  # the document is that of another file
             return {}
+        return {"wfn": self.path, **self._options()}
+
+    def _options(self):
         return {
-            "wfn": self.path,
             "isovalue": self.isovalue_spin.value(),
             "spacing": self.spacing_spin.value(),
             "padding": self.padding_spin.value(),
@@ -1328,6 +1375,15 @@ class EspDialog(QDialog):
         if not self.load_file(path, load_molecule=False):
             return False
         if isinstance(state, dict):
+            self._take_options(state)
+            self._sync_range_controls()
+            self._mark_stale()
+            self._redraw()
+        return True
+
+    def _take_options(self, state):
+        """Use the settings of a project or result file."""
+        if state:
             was = self._updating_range
             self._updating_range = True
             try:
@@ -1364,7 +1420,6 @@ class EspDialog(QDialog):
                     self.cmap_combo.setCurrentText(state["cmap"])
             finally:
                 self._updating_range = was
-        return True
 
     def reject(self):
         if self._closing:
