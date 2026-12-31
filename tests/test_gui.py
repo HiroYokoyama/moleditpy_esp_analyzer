@@ -6,6 +6,7 @@ import json
 import os
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
@@ -1310,3 +1311,94 @@ MO    4     MO 0.0        OCC NO =    2.0000000  ORB. ENERGY =   -0.400000
 END DATA
  TOTAL ENERGY =     -14.000000000000 THE VIRIAL(-V/T)=   2.00000000
 """
+
+
+# -- result files and cube files ---------------------------------------------
+
+
+def _through_dialogs(monkeypatch, save=None, load=None):
+    """Answer the file dialogs of the Results button."""
+    from esp_analyzer import results_button
+
+    dialog = results_button.QFileDialog
+    several = isinstance(load, list)
+    monkeypatch.setattr(dialog, "getSaveFileName", lambda *_a: (save or "", ""))
+    monkeypatch.setattr(
+        dialog, "getOpenFileName", lambda *_a: ("" if several else load, "")
+    )
+    monkeypatch.setattr(dialog, "getOpenFileNames", lambda *_a: (load, ""))
+
+
+def _saved(window, monkeypatch, path):
+    """Save the results of *window* with its button."""
+    button = window.results_button
+    button.update_actions()
+    assert button.save_action.isEnabled() and button.load_action.isEnabled()
+    # The ending is added; the system has asked before a name that exists comes back.
+    name = str(path) if path.exists() else str(path)[: -len(".npz")]
+    _through_dialogs(monkeypatch, save=name)
+    button.save_action.trigger()
+    assert path.is_file()
+    return str(path)
+
+
+def test_results_come_back_without_the_wavefunction_file(
+    context, tmp_path, monkeypatch
+):
+    source, _ = _two_files(tmp_path)
+    window = context.menus[MENU]()
+    window.results_button.update_actions()
+    assert not window.results_button.save_action.isEnabled()
+    assert window.load_file(source)
+    _calculate(window)
+    window.units_combo.setCurrentText("kcal/mol")
+    window.opacity_spin.setValue(0.4)
+    result = window.result
+    text = window.summary_label.text()
+    path = _saved(window, monkeypatch, tmp_path / "saved.npz")
+    molecule = context.current_molecule
+    assert context.get_current_file() == source
+    assert window.load_file(path)  # beside the open wavefunction file
+    assert context.current_molecule is molecule
+    assert context.get_current_file() == source
+    window.follow_host()
+    assert view.ACTOR_SURFACE in context.plotter.actors
+    assert context.menus[MENU]() is window and window.path == path
+    window.close()
+    os.unlink(source)
+
+    context.project, context.current_molecule = None, None
+    window = context.menus[MENU]()
+    _through_dialogs(monkeypatch, load=path)
+    window.results_button.load_action.trigger()
+    assert np.array_equal(window.result["values_au"], result["values_au"])
+    assert window.result["stats"] == result["stats"]
+    assert window.result["extrema"] == result["extrema"]
+    assert window.summary_label.text() == text
+    assert window.units_combo.currentText() == "kcal/mol"
+    assert window.opacity_spin.value() == 0.4 and window.spacing_spin.value() == 0.45
+    assert view.ACTOR_SURFACE in context.plotter.actors
+    assert window.export_button.isEnabled() and window._worker is None
+    _calculate(window, spacing=0.5)  # the wavefunction is in the file as well
+    assert context.save()["wfn"] == path
+    window.close()
+
+
+def test_foreign_result_files_are_refused(context, tmp_path, monkeypatch):
+    from esp_analyzer import gui
+    from esp_analyzer.results import Results, save_results
+
+    window = context.menus[MENU]()
+    assert window.load_file(os.path.join(SAMPLES, "h2o_631gd.wfn"))
+    wfn, shown = window.wfn, []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *a: shown.append(a[2]))
+    for name, plugin_name, match in (
+        ("a.npz", "Another Analyzer", "results of the Another"),
+        ("b.npz", gui._RESULTS, "incomplete"),
+    ):
+        path = str(tmp_path / name)
+        save_results(path, plugin_name, Results({"wfn": wfn}))
+        assert not window.load_file(path)
+        assert match in shown.pop()
+    assert window.wfn is wfn
+    window.close()
