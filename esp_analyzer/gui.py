@@ -44,6 +44,7 @@ from .results import (
     save_results,
 )
 from .results_button import ResultsButton
+from .soft_shading import SoftShadingCheck
 from .surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
@@ -540,6 +541,14 @@ class EspDialog(QDialog):
         self.cmap_combo.addItems(view.COLORMAPS)
         self.cmap_combo.currentIndexChanged.connect(self._redraw)
         vis_row1.addWidget(self.cmap_combo)
+
+        self.bar_check = QCheckBox("Show color bar")
+        self.bar_check.setChecked(True)
+        self.bar_check.setToolTip(
+            "Not saved: on again when the window is opened again."
+        )
+        self.bar_check.toggled.connect(self._redraw)
+        vis_row1.addWidget(self.bar_check)
         vis_row1.addStretch(1)
         vis_layout.addLayout(vis_row1)
 
@@ -578,6 +587,9 @@ class EspDialog(QDialog):
         vis_row2.addWidget(self.opacity_spin)
         vis_row2.addStretch(1)
         vis_layout.addLayout(vis_row2)
+
+        self.soft_check = SoftShadingCheck(self.context, (view.ACTOR_SURFACE,))
+        vis_layout.addLayout(self.soft_check.row)
         layout.addWidget(vis_group)
 
         # Summary stats
@@ -1209,8 +1221,10 @@ class EspDialog(QDialog):
                 opacity=self.opacity_spin.value(),
                 bar_title=bar_title,
                 fmt=fmt,
+                color_bar=self.bar_check.isChecked(),
                 render=False,
             )
+            self.soft_check.apply()
         else:
             view.clear_esp_surface(plotter)
 
@@ -1434,6 +1448,7 @@ class EspDialog(QDialog):
         try:
             self.timer.stop()
             self._cancel_worker()
+            self.soft_check.reset()
             try:
                 view.clear_all(self.context.plotter)
             except RuntimeError:
