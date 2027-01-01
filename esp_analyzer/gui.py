@@ -44,6 +44,7 @@ from .results import (
     save_results,
 )
 from .results_button import ResultsButton
+from .soft_shading import SoftShadingCheck
 from .surface import (
     HARTREE_TO_KCAL,
     build_density_surface,
@@ -578,6 +579,9 @@ class EspDialog(QDialog):
         vis_row2.addWidget(self.opacity_spin)
         vis_row2.addStretch(1)
         vis_layout.addLayout(vis_row2)
+
+        self.soft_check = SoftShadingCheck(self.context, (view.ACTOR_SURFACE,))
+        vis_layout.addLayout(self.soft_check.row)
         layout.addWidget(vis_group)
 
         # Summary stats
@@ -1211,6 +1215,7 @@ class EspDialog(QDialog):
                 fmt=fmt,
                 render=False,
             )
+            self.soft_check.apply()
         else:
             view.clear_esp_surface(plotter)
 
@@ -1434,6 +1439,7 @@ class EspDialog(QDialog):
         try:
             self.timer.stop()
             self._cancel_worker()
+            self.soft_check.reset()
             try:
                 view.clear_all(self.context.plotter)
             except RuntimeError:

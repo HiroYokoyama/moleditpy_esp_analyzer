@@ -55,6 +55,7 @@ def draw_esp_surface(
             "width": 0.65,
             "position_x": 0.175,
         },
+        render=False,
     )
     if render:
         plotter.render()
