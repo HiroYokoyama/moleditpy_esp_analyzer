@@ -11,6 +11,14 @@ ACTOR_MAXIMA = "esp_extrema_max"
 ACTOR_MINIMA = "esp_extrema_min"
 BAR_TITLE_AU = "ESP (a.u.)\n"
 BAR_TITLE_KCAL = "ESP (kcal/mol)\n"
+#: At the bottom right of the 3D view, alike in all analyzers.
+COLOR_BAR = {
+    "vertical": False,
+    "width": 0.45,
+    "height": 0.08,
+    "position_x": 0.5,
+    "position_y": 0.03,
+}
 
 #: Colormaps matching MoleditPy's Mapped Cube Viewer / ORCA Result Analyzer.
 #: The first (jet_r) draws negative (electron-rich) regions in red and positive in blue.
@@ -32,6 +40,7 @@ def draw_esp_surface(
     opacity=0.85,
     bar_title=BAR_TITLE_AU,
     fmt="%.3f",
+    color_bar=True,
     render=True,
 ):
     """Draw *surface* colored by *values* within *limits* on *plotter*."""
@@ -48,12 +57,12 @@ def draw_esp_surface(
         opacity=float(opacity),
         smooth_shading=True,
         name=ACTOR_SURFACE,
+        show_scalar_bar=color_bar,
         scalar_bar_args={
             "title": bar_title,
             "fmt": fmt,
             "n_labels": 5,
-            "width": 0.65,
-            "position_x": 0.175,
+            **COLOR_BAR,
         },
         render=False,
     )

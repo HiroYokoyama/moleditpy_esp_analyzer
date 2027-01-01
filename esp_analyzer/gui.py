@@ -541,6 +541,14 @@ class EspDialog(QDialog):
         self.cmap_combo.addItems(view.COLORMAPS)
         self.cmap_combo.currentIndexChanged.connect(self._redraw)
         vis_row1.addWidget(self.cmap_combo)
+
+        self.bar_check = QCheckBox("Show color bar")
+        self.bar_check.setChecked(True)
+        self.bar_check.setToolTip(
+            "Not saved: on again when the window is opened again."
+        )
+        self.bar_check.toggled.connect(self._redraw)
+        vis_row1.addWidget(self.bar_check)
         vis_row1.addStretch(1)
         vis_layout.addLayout(vis_row1)
 
@@ -1213,6 +1221,7 @@ class EspDialog(QDialog):
                 opacity=self.opacity_spin.value(),
                 bar_title=bar_title,
                 fmt=fmt,
+                color_bar=self.bar_check.isChecked(),
                 render=False,
             )
             self.soft_check.apply()
